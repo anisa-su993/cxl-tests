@@ -1,0 +1,401 @@
+# CXL Dynamic Capacity (DCD) test suite
+
+QEMU-driven validation of the Linux CXL Dynamic Capacity stack: DC
+partition enumeration, the DPA layout rules the driver enforces, extent
+add/release lifecycle, tagged extent groups, and what all of that
+surfaces through sysfs and DAX.
+
+The harness boots a kernel built from the DCD series under an emulated
+CXL topology, drives extents from the host over QMP, runs an in-guest
+TAP driver over ssh, and collects TAP + dmesg. Seven suites cover the
+enumeration contract (partition count, contiguity, static-capacity
+shapes), the extent lifecycle, and tag groups.
+
+> **Scope.** The suites split cleanly in two. **Enumeration** (t1–t4) is
+> fully emulated and is the half that guards the prep series. **Extents**
+> (t5, t6) exercise the add/release path that QEMU models well. The
+> **malformed-payload matrix** (t7) is the half QEMU cannot reach today —
+> see "The validation matrix needs a QEMU patch" below. t7 reports its
+> cases as TAP skips rather than pretending to cover them.
+
+---
+
+## What you need
+
+This targets **out-of-tree work-in-progress branches** — it will not run
+against a stock kernel or stock QEMU. Three moving parts:
+
+| part | what it is |
+|---|---|
+| **kernel** | a `bzImage` built from the DCD series. The enumeration suites need only the prep series (through "cxl/core: Enforce partition order"); the extent and tag suites need the full series (extent handling, `dax_regionX/extentX.Y`, tag groups). |
+| **QEMU** | a `qemu-system-x86_64` with DCD support: `cxl-type3` `num-dc-regions`/`volatile-dc-memdev`/`dc-regions-total-size`, and the `cxl-add-dynamic-capacity` / `cxl-release-dynamic-capacity` QMP commands. t6 additionally needs `cxl-release-dynamic-capacity-status`. |
+| **guest image** | any small Debian/Ubuntu qcow2 used purely as a **userland**. |
+
+> QEMU: `https://github.com/anisa-su993/qemu-anisa/tree/tag-support-cxl-2026-03-25-draft`
+> — the branch these topologies were written against. The
+> release-status QMP command that t6 uses is that branch's tip commit.
+
+### The key simplification
+
+The harness boots your kernel **directly** with QEMU `-kernel`, so the
+guest image is only a root filesystem + userland. **Build all CXL/DAX
+functionality into the `bzImage` (`=y`, not modules)** — the harness
+installs no modules into the guest.
+
+---
+
+## Host requirements
+
+- **KVM**: `/dev/kvm` accessible. The launcher uses `-cpu host
+  -enable-kvm`; pure TCG works but needs a `launch_qemu` edit in
+  `topo-lib.sh` and is much slower.
+- **Packages** (Debian/Ubuntu names): `openssh-client`, `python3`,
+  `iproute2` (for `ss`), and your QEMU build. To create the guest image:
+  `libguestfs-tools` (`virt-customize`).
+- An ssh keypair — the guest trusts your public key.
+
+---
+
+## Setup
+
+### 1. Build QEMU
+
+Build the branch above and sanity-check that it has the DCD knobs the
+topologies use:
+
+    $QEMU -device cxl-type3,help | grep -E 'num-dc-regions|volatile-dc-memdev'
+
+Both should print. If they don't, your QEMU lacks DCD support.
+
+### 2. Build the kernel
+
+On top of a CXL-enabled config, built-in:
+
+    CONFIG_CXL_BUS=y CONFIG_CXL_MEM=y CONFIG_CXL_REGION=y
+    CONFIG_CXL_ACPI=y CONFIG_CXL_PCI=y CONFIG_CXL_PORT=y
+    CONFIG_DEV_DAX=y CONFIG_DEV_DAX_CXL=y CONFIG_DEV_DAX_HMEM=y
+    CONFIG_DYNAMIC_DEBUG=y       # REQUIRED: several assertions read
+                                 # dyndbg output from dmesg
+
+`CONFIG_DYNAMIC_DEBUG` is not optional here. Two assertions parse dmesg:
+the DPA layout lines (`DPA(dynamic_ram_1): [mem ...]`) and the count of
+Get DC Configuration mailbox commands. Without dyndbg those tests skip
+or fail rather than silently passing.
+
+### 3. Create the guest image
+
+Any Debian/Ubuntu qcow2 that has a serial console, `sshd` accepting your
+key as root, and DHCP on the first NIC (`enp0s2`):
+
+    wget https://cloud.debian.org/images/cloud/bookworm/latest/\
+debian-12-genericcloud-amd64.qcow2 -O cxl-test.qcow2
+
+    export LIBGUESTFS_BACKEND=direct
+    NETPLAN='network:\n  version: 2\n  ethernets:\n    enp0s2:\n      dhcp4: true\n'
+    virt-customize -a cxl-test.qcow2 \
+      --root-password password:root \
+      --install openssh-server,pciutils \
+      --ssh-inject root:file:$HOME/.ssh/id_ed25519.pub \
+      --run-command 'systemctl enable ssh' \
+      --run-command "printf '$NETPLAN' > /etc/netplan/50-enp0s2.yaml" \
+      --run-command 'chmod 600 /etc/netplan/50-enp0s2.yaml'
+
+The launcher passes `root=/dev/sda1`; set `ROOTDEV` if yours differs.
+The guest bootloader is bypassed (`-kernel`), so this cmdline is what
+counts, not the image's grub. Never set `net.ifnames=0` — predictable
+naming is what keeps the NIC at `enp0s2`.
+
+### 4. Point the harness at your builds
+
+    export QEMU=/path/to/qemu-anisa/build/qemu-system-x86_64
+    export KERNEL=/path/to/linux/arch/x86/boot/bzImage
+    export IMG=/path/to/cxl-test.qcow2
+
+---
+
+## Run
+
+    ./run-all.sh
+
+Boots each topology in turn (one QEMU at a time, ssh forwarded on
+`127.0.0.1:$SSHPORT`), runs its suite, and collects TAP + dmesg under
+`$RUNDIR/results/`. Exit status is 0 iff every suite passes.
+
+    ./run-all.sh t2          # one suite
+    ./run-all.sh t1 t2       # a subset, in the given order
+
+Valid names: `t1 t2 t3 t4 t5 t6 t7`. Wall-clock is dominated by one
+guest boot per suite.
+
+---
+
+## Configuration
+
+Environment variables read by `topo-lib.sh` / `run-all.sh`. Defaults in
+parentheses.
+
+**Paths and environment**
+
+    QEMU          qemu-system-x86_64 binary   (~/qemu-anisa/build/...)
+    KERNEL        bzImage to boot with -kernel (~/linux/arch/x86/boot/bzImage)
+    IMG           guest rootfs qcow2           (~/img/cxl-test.qcow2)
+    ROOTDEV       guest root partition         (/dev/sda1)
+    SSH_KEY       ssh identity file; empty uses your default/agent  ()
+    EXTRA_APPEND  extra kernel cmdline appended to BOOTARGS         ()
+    SSHPORT       host-forwarded guest ssh port (27120)
+    RUNDIR        scratch: console.log, qmp-sock, pidfile, boot_id
+                  (/tmp/dcd-tests)
+    OUT           results dir: per-suite TAP + dmesg  (RUNDIR/results)
+
+**Topology knobs** (consumed by `topos/*.sh`)
+
+    VMEM_SIZE        volatile static capacity      (2G)
+    PMEM_SIZE        persistent static capacity    (512M)
+    DC_SIZE          total dynamic capacity        (per-topology)
+    NUM_DC_REGIONS   DC partitions the device reports (per-topology)
+    CFMW_SIZE        CFMWS window size             (8G)
+
+The default static capacity is chosen so it ends on a 256M boundary:
+2G + 512M = DPA `0xa0000000`, which is where DC partition 0 must begin.
+If you change `VMEM_SIZE`/`PMEM_SIZE`, keep the sum 256M-aligned or the
+device will not realize.
+
+e.g. a one-off four-partition run on the basic topology:
+
+    NUM_DC_REGIONS=4 DC_SIZE=2G ./topos/t1-dcd-basic.sh
+
+---
+
+## The suites
+
+### t1 — enumeration happy path (~9 checks)
+
+    rp0 -- mem0     2G ram + 512M pmem static, 1 x 512M DC region
+
+The baseline. Proves DCD enumerates, `dynamic_ram_1` appears with
+non-zero size, Get DC Configuration is issued **exactly once**, the
+partition begins exactly at the end of static capacity, nothing
+disabled DCD, and a DC-backed region commits and brings up a
+`dax_region` with no extents yet.
+
+### t2 — eight DC partitions (~12 checks)
+
+    rp0 -- mem0     same static capacity, 8 x 512M DC regions
+
+The regression topology for *"validate only the DC partition Linux
+configures"*. The device advertises eight partitions; the driver must
+still issue **one** Get DC Configuration command, surface exactly one
+`dynamic_ram_*` partition, size it at one region (512M) rather than the
+whole 4G span, and never log anything about partitions 1–7.
+
+Before the rework the driver looped until it had read every advertised
+partition. On a small mailbox payload that took two commands — which is
+why the "exactly once" assertion is the sharp one here. See the payload
+note below to make this test maximally strong.
+
+### t3 — volatile-only static capacity (~11 checks)
+
+    rp0 -- mem0     2G ram, no pmem, 1 x 512M DC region
+
+`cxl_configure_dcd()` compares the DC base against the end of *total
+static capacity*, not the end of pmem. A device with no persistent
+capacity is the case that tells those two apart: DC partition 0 must
+land at `0x80000000`, and no static-capacity complaint may appear.
+
+### t4 — no static capacity at all (~11 checks)
+
+    rp0 -- mem0     no ram, no pmem, 1 x 512M DC region at DPA 0
+
+The boundary case for the contiguity rule: with no static capacity, the
+end of static capacity is DPA 0, so a DC partition based at 0 meets it
+exactly — neither the overlap error nor the gap warning may fire. Also
+the topology most likely to expose an ordering assumption in
+`cxl_dpa_setup()`, since `part[0]` is dynamic rather than ram.
+
+This is not a hypothetical shape: DCD-only devices exist.
+
+### t5 — extent add/release lifecycle (~16 checks, 4 phases)
+
+    rp0 -- mem0     2G ram + 512M pmem static, 1 x 2G DC region
+
+Interleaved host/guest. The guest commits a DC region; the host adds two
+16M extents over QMP; the guest asserts both surfaced under
+`dax_regionX/extentX.Y` with `offset`, `length` and `uuid`, and that
+lengths are 2M-block aligned. The host then releases one extent (one
+must remain), then the other (none may remain, and the `dax_region` must
+survive).
+
+### t6 — tagged extent groups (~8 checks, 3 phases)
+
+Same topology as t5. The host adds a two-extent group under one tag; the
+guest asserts both surfaced and that they **share a uuid** — the group,
+not the individual extent, is the unit the driver tracks. The host then
+releases the whole group with a tag-based release and queries
+`cxl-release-dynamic-capacity-status`; the guest asserts the group is
+gone.
+
+### t7 — malformed Get DC Configuration payloads (12 skips)
+
+Every case reports as a TAP skip. See the next section.
+
+---
+
+## The validation matrix needs a QEMU patch
+
+The prep series' per-field validation — bad block size, zero decode
+length, length exceeding decode length, unaligned base, an out-of-range
+partition count — is the part with the most error paths and the least
+emulation. **None of it is reachable on the QEMU branch above.**
+
+`cxl_create_dc_regions()` in `hw/mem/cxl_type3.c` builds every DC region
+from `num-dc-regions` and the backend size, with:
+
+- block size hardcoded to 2 MiB,
+- `decode_len` always equal to `region_len`,
+- bases derived contiguously from the end of static capacity,
+- all regions equal in size.
+
+There is no device property and no environment hook that lets a topology
+emit a bad field, so a topology cannot construct any of these cases. t7
+enumerates them as skips so the gap is visible in the TAP output rather
+than silently absent.
+
+To close it, QEMU needs a way to corrupt one field of one region's Get
+DC Config record. The smallest useful change is a set of `x-dc-*`
+properties on `cxl-type3` read in `cmd_dcd_get_dyn_cap_config()` — e.g.
+`x-dc-bad-block-size`, `x-dc-zero-decode-len`, `x-dc-base-offset`,
+`x-dc-num-regions-override` — applied to the outgoing payload only, so
+the device still realizes normally.
+
+**Mailbox payload size.** Separately, `CXL_MAILBOX_PAYLOAD_SHIFT` is
+hardcoded to 11 (2048 bytes) in `include/hw/cxl/cxl_device.h`. Eight
+partition records plus the trailing counts is 344 bytes, so on stock
+QEMU even eight partitions come back in a single command — meaning t2's
+"exactly once" assertion passes on the *old* driver too. Shrinking the
+payload to the 256-byte spec minimum (shift 8) makes the old code take
+two commands and turns t2 into a true regression test:
+
+    -#define CXL_MAILBOX_PAYLOAD_SHIFT 11
+    +#define CXL_MAILBOX_PAYLOAD_SHIFT 8
+
+Until that patch is applied, treat t2 as a coverage test rather than a
+regression test.
+
+---
+
+## Running one suite by hand
+
+`./run-all.sh <suite>` is the scripted path. For interactive work, which
+leaves the guest running:
+
+    ./topos/t5-dcd-extents.sh              # boots in background
+    source topo-lib.sh
+    wait_for_guest 180
+    guest_scp guest/run-tests.sh root@localhost:/tmp/
+    guest_ssh "bash /tmp/run-tests.sh t5"  # sets up the region
+    dcd_add 0 0 $((16 * 1024 * 1024))      # add an extent from the host
+    guest_ssh "bash /tmp/run-tests.sh t5b" # assert it surfaced
+    # ... poke at the live guest here ...
+    stop_qemu
+
+Host-side extent helpers, all against `$DCD_PATH`
+(`/machine/peripheral/mem0` by default):
+
+    dcd_add     <region> <offset> <len> [tag]
+    dcd_release <region> <offset> <len> [tag] [policy] [forced]
+    dcd_status  <region> <tag>
+    qmp_cmd     '<json>'
+
+Offsets and lengths are bytes and must be 2M-block aligned. `policy` is
+`prescriptive` (default) or `tag-based`; a tag-based release ignores the
+offset/len and takes the tag.
+
+---
+
+## Debugging failures
+
+| symptom | cause | fix |
+|---|---|---|
+| `launch failed`, QEMU printing `Property 'cxl-type3.num-dc-regions' not found` | QEMU lacks DCD support | build/point `QEMU` at the branch above |
+| `launch failed`, `backend size is not multiple of region len` | `DC_SIZE` is not a multiple of `NUM_DC_REGIONS * 256M` | resize; QEMU requires each region 256M-aligned |
+| `launch failed`, `DC region base not aligned` | static capacity does not end on a 256M boundary | fix `VMEM_SIZE + PMEM_SIZE` |
+| `Bail out! no CXL memdev found` | CXL built as modules, or the device did not probe | rebuild `=y`; check `console.log` |
+| "Get DC Configuration issued exactly once" fails with 0 | dyndbg off | `CONFIG_DYNAMIC_DEBUG=y`; the cmdline already sets `cxl_pci.dyndbg=+fplm` |
+| "begins at end of static capacity" skips | no DPA dyndbg lines | same as above, for `cxl_core` |
+| extent counts are 0 in t5b | kernel has only the prep series | the extent suites need the full DCD series |
+| `guest failed to come up`, console ends in `Unable to mount root fs` | wrong root device | set `ROOTDEV` |
+| `guest failed to come up (or stale boot)` immediately | reused a running guest | `rm $RUNDIR/boot_id`, or `stop_qemu` first |
+
+General:
+
+- `$RUNDIR/results/<suite>.tap` and `<suite>.dmesg` per run.
+- `$RUNDIR/console.log` — full serial console of the last boot.
+- dyndbg is on for all cxl modules (see `BOOTARGS`), so every rejected
+  partition and every DPA placement names itself in dmesg.
+
+---
+
+## Gotchas the harness already encodes
+
+- **Sysfs sizes are hex.** Partition `size`, extent `offset` and
+  `length` are all `%#llx`. A raw `"0x0"` is not string-equal to `"0"`,
+  so a naive non-zero check passes on a zero-sized partition. Everything
+  numeric goes through `num()` in `guest/run-tests.sh`.
+- **Enumeration assertions read probe-time dmesg.** The DPA layout lines
+  and the Get DC Config commands are printed once, at probe. Clearing
+  the log and then reading it finds nothing — so `run-all.sh` unbinds and
+  rebinds `cxl_pci` to replay enumeration into a clean log.
+- **The DC block size is 2 MiB on this QEMU**, not a device property.
+  Extent offsets and lengths that are not multiples of it are rejected
+  by the driver rather than surfaced.
+- **`dax_region` survives extent release.** Only the `extentX.Y`
+  children go away; asserting the region disappears is wrong.
+- **Guest `memN` naming does not track QEMU device ids.** These
+  topologies are single-device so it does not bite, but anything
+  asymmetric must pin by BDF (`bdf_for_mem`).
+
+## Emulation limits (can't be tested here)
+
+- No malformed Get DC Config payloads (see above) — the whole per-field
+  validation matrix.
+- Mailbox payload size is fixed at 2048 bytes without a patch, so the
+  multi-round read path cannot be provoked.
+- No DCD event-interrupt coalescing behaviour: QEMU raises the event
+  interrupt synchronously, so the driver's drain loop is exercised only
+  in its trivial shape.
+- Block size is a single hardcoded value, so the block-size validation
+  and the 32-bit `is_power_of_2()` truncation case are unreachable.
+
+## Adding a suite
+
+1. Copy a `topos/t*.sh`, adjust the backends and `num-dc-regions` (keep
+   the e1000 first and the `-M cxl-fmw...` window last).
+2. Add a `case` arm in `guest/run-tests.sh` using the `ok`/`fail`/
+   `skip`/`check`/`expect_eq` helpers and the provisioning library
+   (`create_dc_region`, `commit_region`, `destroy_region`,
+   `dax_region_for`, `extents_in`).
+3. Register it in `run-all.sh`'s `TOPO` map and `ORDER`.
+4. For an interleaved host/guest suite, add phases (`tNb`, `tNc`) and
+   drive the host half from `run_suite`'s `case`, as t5 and t6 do.
+
+## Repository layout
+
+    topo-lib.sh          QEMU launcher library: config knobs, boot args,
+                         ssh/scp/qmp helpers, DCD extent helpers,
+                         boot-id staleness guard, kill-wait
+    topos/t*.sh          one topology per suite (see The suites)
+    guest/run-tests.sh   in-guest TAP driver; takes the suite/phase name
+    run-all.sh           orchestrator; also drives the host half of the
+                         interleaved extent suites
+
+## References
+
+- **CXL r4.0** — §8.2.10.9.9 Dynamic Capacity commands (opcodes 48XXh);
+  Table 8-345/8-346/8-347 (Get DC Configuration input, output, and the
+  per-region record); §7.6.7.6.5/7.6.7.6.6 (Initiate Add/Release
+  Dynamic Capacity, the FM-API operations QEMU's QMP commands model).
+- **Linux** — `Documentation/driver-api/cxl/linux/cxl-driver.rst`, "DPA
+  Partitions", for the layout rules t1–t4 assert and the split between
+  what the spec mandates and what Linux chooses.
+- `Documentation/ABI/testing/sysfs-bus-cxl` for
+  `dax_regionX/extentX.Y/{offset,length,uuid}`.
