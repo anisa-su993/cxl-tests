@@ -1,5 +1,5 @@
 #!/bin/bash
-# topo-lib.sh - QEMU launch library for CXL Dynamic Capacity (DCD) testing
+# topo-lib.sh - QEMU launch library shared by the cxl-tests suites
 #
 # Usage: source this file, then call launch_qemu with topology device args.
 #        Guest reachable via: guest_ssh <cmd>
@@ -13,7 +13,11 @@ ROOTDEV=${ROOTDEV:-/dev/sda1}	# guest root partition (match your image)
 SSH_KEY=${SSH_KEY:-}		# ssh identity file; empty = default/agent
 EXTRA_APPEND=${EXTRA_APPEND:-}	# extra kernel cmdline appended to BOOTARGS
 SSHPORT=${SSHPORT:-27120}
-RUNDIR=${RUNDIR:-/tmp/dcd-tests}
+# KVM by default; ACCEL=tcg CPU_MODEL=qemu64 runs without /dev/kvm access,
+# at maybe 10x the boot time.
+ACCEL=${ACCEL:-kvm}
+CPU_MODEL=${CPU_MODEL:-host}
+RUNDIR=${RUNDIR:-/tmp/cxl-tests}
 QMPSOCK=$RUNDIR/qmp-sock
 CONSOLE_LOG=$RUNDIR/console.log
 PIDFILE=$RUNDIR/qemu.pid
@@ -46,17 +50,16 @@ $EXTRA_APPEND"
 launch_qemu() {
 	stop_qemu
 	rm -f "$CONSOLE_LOG"
-	"$QEMU" -smp 4 -m 4G -cpu host \
+	"$QEMU" -smp 4 -m 4G -cpu "$CPU_MODEL" \
 		-drive file="$IMG" \
 		-kernel "$KERNEL" \
 		-append "$BOOTARGS" \
-		-machine q35,accel=kvm,cxl=on \
+		-machine q35,accel=$ACCEL,cxl=on \
 		-device e1000,netdev=net0 \
 		-netdev user,id=net0,hostfwd=tcp:127.0.0.1:$SSHPORT-:22 \
 		"$@" \
 		-qmp unix:$QMPSOCK,server,wait=off \
 		-display none \
-		-enable-kvm \
 		-serial file:"$CONSOLE_LOG" \
 		-pidfile "$PIDFILE" \
 		-daemonize
@@ -136,7 +139,8 @@ EOF
 # The QOM path for a topology device id is /machine/peripheral/<id>.
 # Offsets and lengths are bytes and must be block-size aligned; this
 # QEMU branch hardcodes a 2M DC block size (cxl_create_dc_regions()).
-DCD_PATH=${DCD_PATH:-/machine/peripheral/mem0}
+DEV_PATH=${DEV_PATH:-/machine/peripheral/mem0}
+DCD_PATH=${DCD_PATH:-$DEV_PATH}
 DCD_BLOCK=${DCD_BLOCK:-$((2 * 1024 * 1024))}
 
 # dcd_add <region> <offset> <len> [tag]
@@ -202,5 +206,27 @@ r = json.loads(f.readline())
 if "error" in r:
     print("error:" + r["error"].get("desc", "")); sys.exit(1)
 print(r.get("return", {}).get("status", ""))
+EOF
+}
+
+# --- Event log helpers -----------------------------------------------
+# inject_event [log]   log: informational (default) | warning | failure | fatal
+# Adds one General Media event record, which sets the log's Event Status
+# bit and raises the event interrupt.
+inject_event() {
+	local log=${1:-informational}
+	python3 - "$QMPSOCK" "$DEV_PATH" "$log" <<'EOF'
+import json, socket, sys
+sock, path, log = sys.argv[1:4]
+s = socket.socket(socket.AF_UNIX); s.connect(sock)
+f = s.makefile("rw"); f.readline()
+f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n"); f.flush(); f.readline()
+f.write(json.dumps({"execute": "cxl-inject-general-media-event",
+                    "arguments": {"path": path, "log": log, "flags": 0,
+                                  "dpa": 0x1000, "descriptor": 0, "type": 0,
+                                  "transaction-type": 0, "sub-type": 0}}) + "\n")
+f.flush()
+line = f.readline().strip(); print(line)
+sys.exit(1 if '"error"' in line else 0)
 EOF
 }

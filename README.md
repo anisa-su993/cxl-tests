@@ -1,9 +1,17 @@
-# CXL Dynamic Capacity (DCD) test suite
+# CXL test suites
 
-QEMU-driven validation of the Linux CXL Dynamic Capacity stack: DC
-partition enumeration, the DPA layout rules the driver enforces, extent
-add/release lifecycle, tagged extent groups, and what all of that
-surfaces through sysfs and DAX.
+QEMU-driven validation of the Linux CXL stack. Two suites share one
+harness:
+
+| suite | what it covers |
+|---|---|
+| **`dcd/`** | Dynamic Capacity: DC partition enumeration, the DPA layout rules the driver enforces, extent add/release lifecycle, tagged extent groups, and what all of that surfaces through sysfs and DAX. |
+| **`general/`** | Everything not DCD-specific. Today: the event log drain path against a misbehaving device. |
+
+Each suite owns its `run-all.sh`, `topos/` and `guest/run-tests.sh`;
+`topo-lib.sh` at the top level is shared.
+
+The DCD suites:
 
 The harness boots a kernel built from the DCD series under an emulated
 CXL topology, drives extents from the host over QMP, runs an in-guest
@@ -115,17 +123,19 @@ naming is what keeps the NIC at `enp0s2`.
 
 ## Run
 
-    ./run-all.sh
+    ./dcd/run-all.sh         # dynamic capacity
+    ./general/run-all.sh     # everything else
 
 Boots each topology in turn (one QEMU at a time, ssh forwarded on
 `127.0.0.1:$SSHPORT`), runs its suite, and collects TAP + dmesg under
 `$RUNDIR/results/`. Exit status is 0 iff every suite passes.
 
-    ./run-all.sh t2          # one suite
-    ./run-all.sh t1 t2       # a subset, in the given order
+    ./dcd/run-all.sh t2          # one suite
+    ./dcd/run-all.sh t1 t2       # a subset, in the given order
+    ./general/run-all.sh g2      # same shape
 
-Valid names: `t1 t2 t3 t4 t5 t6 t7`. Wall-clock is dominated by one
-guest boot per suite.
+Valid names: `t1 t2 t3 t4 t5 t6 t7` for `dcd/`, `g1 g2` for `general/`.
+Wall-clock is dominated by one guest boot per suite.
 
 ---
 
@@ -143,11 +153,17 @@ parentheses.
     SSH_KEY       ssh identity file; empty uses your default/agent  ()
     EXTRA_APPEND  extra kernel cmdline appended to BOOTARGS         ()
     SSHPORT       host-forwarded guest ssh port (27120)
+    ACCEL         qemu accelerator             (kvm)
+    CPU_MODEL     -cpu model                   (host)
+    BOOT_TIMEOUT  seconds to wait for the guest (180)
     RUNDIR        scratch: console.log, qmp-sock, pidfile, boot_id
-                  (/tmp/dcd-tests)
+                  (/tmp/cxl-tests)
     OUT           results dir: per-suite TAP + dmesg  (RUNDIR/results)
 
-**Topology knobs** (consumed by `topos/*.sh`)
+Without `/dev/kvm` access, `ACCEL=tcg CPU_MODEL=qemu64` works but boots
+roughly ten times slower, so raise `BOOT_TIMEOUT` to match.
+
+**Topology knobs** (consumed by `dcd/topos/*.sh`)
 
     VMEM_SIZE        volatile static capacity      (2G)
     PMEM_SIZE        persistent static capacity    (512M)
@@ -162,11 +178,11 @@ device will not realize.
 
 e.g. a one-off four-partition run on the basic topology:
 
-    NUM_DC_REGIONS=4 DC_SIZE=2G ./topos/t1-dcd-basic.sh
+    NUM_DC_REGIONS=4 DC_SIZE=2G ./dcd/topos/t1-dcd-basic.sh
 
 ---
 
-## The suites
+## The DCD suites
 
 ### t1 — enumeration happy path (~9 checks)
 
@@ -240,6 +256,51 @@ Every case reports as a TAP skip. See the next section.
 
 ---
 
+## The general suites
+
+Both cover `cxl_event_thread()`, which drains every log named in the
+Event Status register and repeats until that register reads zero. The
+register is device-owned and read-only (CXL r3.2 8.2.9.3.1 Table 8-203),
+so a device that mishandles it used to spin the thread forever.
+
+Each suite boots one misbehaving device, clears the guest log, injects a
+single General Media event into the informational log over QMP, and then
+asserts what the driver did with that one interrupt.
+
+**Both need QEMU fault-injection knobs** that are not upstream. They live
+in `hw/cxl/cxl-events.c` and are read from the environment, so one build
+serves both suites:
+
+    CXL_TEST_STICKY_EVENT_STATUS=1   cxl_event_delete_head() skips the
+                                     cxl_event_set_status(..., false),
+                                     so the bit survives a full drain
+    CXL_TEST_EVENT_RETRY=1           cxl_event_get_records() and
+                                     cxl_event_clear_records() return
+                                     CXL_MBOX_RETRY_REQUIRED for every log
+
+The topology scripts export the knob they need, so `run-all.sh` needs no
+extra setup.
+
+### g1 — status bit set with an empty log (3 checks)
+
+The Montage c003 (FW 31.0001.04.600R) behaviour: records are retrieved,
+cleared with RC 0, and a follow-up query reports an empty log, but the
+status bit stays set. Asserts that the record is still reported and
+cleared, that the driver names the stuck bit, and that the mailbox goes
+quiet afterwards. Before the fix this ran at roughly 660k mailbox
+commands per second on one pegged core.
+
+### g2 — Retry Required on every event command (4 checks)
+
+The drain never completes because the device will not answer. Asserts
+that Retry Required surfaces as `-EAGAIN` rather than the `-ENXIO` every
+other return code collapses to, that the driver retries a bounded number
+of times and then says so, and that it stops. The attempt count is
+asserted exactly: one log bit set means one Get per attempt, so the
+count is `CXL_EVENT_DRAIN_ATTEMPTS`.
+
+---
+
 ## The validation matrix needs a QEMU patch
 
 The prep series' per-field validation — bad block size, zero decode
@@ -285,13 +346,13 @@ regression test.
 
 ## Running one suite by hand
 
-`./run-all.sh <suite>` is the scripted path. For interactive work, which
-leaves the guest running:
+`./<suite>/run-all.sh <name>` is the scripted path. For interactive work,
+which leaves the guest running:
 
-    ./topos/t5-dcd-extents.sh              # boots in background
+    ./dcd/topos/t5-dcd-extents.sh          # boots in background
     source topo-lib.sh
     wait_for_guest 180
-    guest_scp guest/run-tests.sh root@localhost:/tmp/
+    guest_scp dcd/guest/run-tests.sh root@localhost:/tmp/
     guest_ssh "bash /tmp/run-tests.sh t5"  # sets up the region
     dcd_add 0 0 $((16 * 1024 * 1024))      # add an extent from the host
     guest_ssh "bash /tmp/run-tests.sh t5b" # assert it surfaced
@@ -368,25 +429,31 @@ General:
 
 ## Adding a suite
 
-1. Copy a `topos/t*.sh`, adjust the backends and `num-dc-regions` (keep
+1. Copy a `dcd/topos/t*.sh`, adjust the backends and `num-dc-regions` (keep
    the e1000 first and the `-M cxl-fmw...` window last).
-2. Add a `case` arm in `guest/run-tests.sh` using the `ok`/`fail`/
+2. Add a `case` arm in that suite's `guest/run-tests.sh` using the `ok`/`fail`/
    `skip`/`check`/`expect_eq` helpers and the provisioning library
    (`create_dc_region`, `commit_region`, `destroy_region`,
    `dax_region_for`, `extents_in`).
-3. Register it in `run-all.sh`'s `TOPO` map and `ORDER`.
+3. Register it in that suite's `run-all.sh` `TOPO` map and `ORDER`.
 4. For an interleaved host/guest suite, add phases (`tNb`, `tNc`) and
    drive the host half from `run_suite`'s `case`, as t5 and t6 do.
 
 ## Repository layout
 
-    topo-lib.sh          QEMU launcher library: config knobs, boot args,
-                         ssh/scp/qmp helpers, DCD extent helpers,
-                         boot-id staleness guard, kill-wait
-    topos/t*.sh          one topology per suite (see The suites)
-    guest/run-tests.sh   in-guest TAP driver; takes the suite/phase name
-    run-all.sh           orchestrator; also drives the host half of the
-                         interleaved extent suites
+    topo-lib.sh              QEMU launcher library, shared by both
+                             suites: config knobs, boot args, ssh/scp/qmp
+                             helpers, DCD extent helpers, event
+                             injection, boot-id staleness guard
+    dcd/topos/t*.sh          one topology per DCD suite (see The suites)
+    dcd/guest/run-tests.sh   in-guest TAP driver; takes the suite/phase
+    dcd/run-all.sh           orchestrator; also drives the host half of
+                             the interleaved extent suites
+    general/topos/g*.sh      one topology per general suite
+    general/guest/run-tests.sh
+                             in-guest TAP driver for the general suites
+    general/run-all.sh       orchestrator: boot, clear dmesg, inject one
+                             event, assert what the driver did
 
 ## References
 
