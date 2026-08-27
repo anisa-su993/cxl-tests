@@ -6,7 +6,7 @@ harness:
 | suite | what it covers |
 |---|---|
 | **`dcd/`** | Dynamic Capacity: DC partition enumeration, the DPA layout rules the driver enforces, extent add/release lifecycle, tagged extent groups, and what all of that surfaces through sysfs and DAX. |
-| **`general/`** | Everything not DCD-specific. Today: the event log drain path against a misbehaving device. |
+| **`events/`** | Everything not DCD-specific. Today: the event log drain path against a misbehaving device. |
 
 Each suite owns its `run-all.sh`, `topos/` and `guest/run-tests.sh`;
 `topo-lib.sh` at the top level is shared.
@@ -124,7 +124,7 @@ naming is what keeps the NIC at `enp0s2`.
 ## Run
 
     ./dcd/run-all.sh         # dynamic capacity
-    ./general/run-all.sh     # everything else
+    ./events/run-all.sh     # everything else
 
 Boots each topology in turn (one QEMU at a time, ssh forwarded on
 `127.0.0.1:$SSHPORT`), runs its suite, and collects TAP + dmesg under
@@ -132,9 +132,9 @@ Boots each topology in turn (one QEMU at a time, ssh forwarded on
 
     ./dcd/run-all.sh t2          # one suite
     ./dcd/run-all.sh t1 t2       # a subset, in the given order
-    ./general/run-all.sh g2      # same shape
+    ./events/run-all.sh retry-required      # same shape
 
-Valid names: `t1 t2 t3 t4 t5 t6 t7` for `dcd/`, `g1 g2` for `general/`.
+Valid names: `t1 t2 t3 t4 t5 t6 t7` for `dcd/`, `sticky-status retry-required` for `events/`.
 Wall-clock is dominated by one guest boot per suite.
 
 ---
@@ -256,7 +256,7 @@ Every case reports as a TAP skip. See the next section.
 
 ---
 
-## The general suites
+## The event suites
 
 Both cover `cxl_event_thread()`, which drains every log named in the
 Event Status register and repeats until that register reads zero. The
@@ -281,7 +281,7 @@ serves both suites:
 The topology scripts export the knob they need, so `run-all.sh` needs no
 extra setup.
 
-### g1 — status bit set with an empty log (3 checks)
+### sticky-status — status bit set with an empty log (3 checks)
 
 The Montage c003 (FW 31.0001.04.600R) behaviour: records are retrieved,
 cleared with RC 0, and a follow-up query reports an empty log, but the
@@ -290,7 +290,7 @@ cleared, that the driver names the stuck bit, and that the mailbox goes
 quiet afterwards. Before the fix this ran at roughly 660k mailbox
 commands per second on one pegged core.
 
-### g2 — Retry Required on every event command (4 checks)
+### retry-required — Retry Required on every event command (4 checks)
 
 The drain never completes because the device will not answer. Asserts
 that Retry Required surfaces as `-EAGAIN` rather than the `-ENXIO` every
@@ -449,10 +449,10 @@ General:
     dcd/guest/run-tests.sh   in-guest TAP driver; takes the suite/phase
     dcd/run-all.sh           orchestrator; also drives the host half of
                              the interleaved extent suites
-    general/topos/g*.sh      one topology per general suite
-    general/guest/run-tests.sh
-                             in-guest TAP driver for the general suites
-    general/run-all.sh       orchestrator: boot, clear dmesg, inject one
+    events/topos/g*.sh      one topology per general suite
+    events/guest/run-tests.sh
+                             in-guest TAP driver for the event suites
+    events/run-all.sh       orchestrator: boot, clear dmesg, inject one
                              event, assert what the driver did
 
 ## References
