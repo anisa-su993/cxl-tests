@@ -17,6 +17,10 @@ SSHPORT=${SSHPORT:-27120}
 # at maybe 10x the boot time.
 ACCEL=${ACCEL:-kvm}
 CPU_MODEL=${CPU_MODEL:-host}
+# MEM is passed to -m as given, so it can carry maxmem/slots when the guest
+# needs hotplug room, e.g. MEM="8G,maxmem=64G,slots=8" for cxl_test.
+SMP=${SMP:-4}
+MEM=${MEM:-4G}
 RUNDIR=${RUNDIR:-/tmp/cxl-tests}
 QMPSOCK=$RUNDIR/qmp-sock
 CONSOLE_LOG=$RUNDIR/console.log
@@ -50,7 +54,7 @@ $EXTRA_APPEND"
 launch_qemu() {
 	stop_qemu
 	rm -f "$CONSOLE_LOG"
-	"$QEMU" -smp 4 -m 4G -cpu "$CPU_MODEL" \
+	"$QEMU" -smp "$SMP" -m "$MEM" -cpu "$CPU_MODEL" \
 		-drive file="$IMG" \
 		-kernel "$KERNEL" \
 		-append "$BOOTARGS" \

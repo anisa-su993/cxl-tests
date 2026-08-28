@@ -156,6 +156,8 @@ parentheses.
     ACCEL         qemu accelerator             (kvm)
     CPU_MODEL     -cpu model                   (host)
     BOOT_TIMEOUT  seconds to wait for the guest (180)
+    SMP           guest vcpus                  (4)
+    MEM           -m argument, verbatim        (4G)
     RUNDIR        scratch: console.log, qmp-sock, pidfile, boot_id
                   (/tmp/cxl-tests)
     OUT           results dir: per-suite TAP + dmesg  (RUNDIR/results)
