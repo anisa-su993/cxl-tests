@@ -401,6 +401,20 @@ General:
 
 ## Gotchas the harness already encodes
 
+- **`memhp_default_state=online` is for the DCD suites only.** It is in the
+  default `BOOTARGS` so dynamic capacity comes online without a manual
+  step. Anything that creates regions repeatedly — ndctl's cxl suite
+  against `cxl_test`, for instance — must override `BOOTARGS` to drop it:
+  auto-onlining each region as System RAM consumes the root decoder's
+  address window, and the next `cxl create-region` fails with
+  `set_size failed: Numerical result out of range` (`-ERANGE` out of
+  `alloc_free_mem_region()`). The failures land several tests later than
+  the cause, so they look unrelated.
+- **`cxl_test` needs a CXL host bridge to exist.** Booting `-machine
+  q35,cxl=on` with no `pxb-cxl` and no `cxl-fmw` window page-faults in the
+  page allocator when `cxl_test` loads. Give the guest a host bridge and a
+  window even when the suite only uses mock devices.
+
 - **Sysfs sizes are hex.** Partition `size`, extent `offset` and
   `length` are all `%#llx`. A raw `"0x0"` is not string-equal to `"0"`,
   so a naive non-zero check passes on a zero-sized partition. Everything
