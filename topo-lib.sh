@@ -43,11 +43,11 @@ mkdir -p "$RUNDIR"
 # cxl_pci dyndbg is what makes "Sending command: 0x4800" appear in dmesg;
 # several suites count those to prove the driver reads Get DC Configuration
 # exactly once. Do not drop it.
-BOOTARGS="root=$ROOTDEV console=ttyS0 serial selinux=0 audit=0 \
+BOOTARGS=${BOOTARGS:-"root=$ROOTDEV console=ttyS0 serial selinux=0 audit=0 \
 ignore_loglevel rw memhp_default_state=online \
 cxl_acpi.dyndbg=+fplm cxl_pci.dyndbg=+fplm cxl_core.dyndbg=+fplm \
 cxl_mem.dyndbg=+fplm cxl_port.dyndbg=+fplm cxl_region.dyndbg=+fplm \
-$EXTRA_APPEND"
+$EXTRA_APPEND"}
 
 # launch_qemu <device args...>
 # Boots in background; console to $CONSOLE_LOG, qmp on $QMPSOCK.
