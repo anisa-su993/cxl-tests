@@ -49,8 +49,9 @@ run_suite() { # run_suite <topo-script> <suite>
 declare -A TOPO=(
 	[sticky-status]=sticky-status.sh
 	[retry-required]=retry-required.sh
+	[bad-record-count]=bad-record-count.sh
 )
-ORDER="sticky-status retry-required"
+ORDER="sticky-status retry-required bad-record-count"
 
 # No args: run everything. Otherwise run only the named suites, e.g.
 #   ./run-all.sh retry-required

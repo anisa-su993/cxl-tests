@@ -1,6 +1,6 @@
 #!/bin/bash
 # In-guest driver for the general CXL suites. TAP-ish output on stdout.
-# Usage: run-tests.sh <suite>   (suite: sticky-status, retry-required)
+# Usage: run-tests.sh <suite>   (suite: sticky-status, retry-required, bad-record-count)
 #
 # Both suites are read from dmesg. run-all.sh clears the log, injects one
 # event over QMP, waits for the event thread to settle, then calls this.
@@ -52,6 +52,18 @@ retry-required)
 	# One log bit set, one Get per attempt, CXL_EVENT_DRAIN_ATTEMPTS of
 	# them. Bare "not ok" here means the bound moved.
 	expect_eq "drain was attempted 3 times" "$(mbox_count 0x0100)" "3"
+	expect_quiet
+	;;
+bad-record-count)
+	# The count is rejected before any record is read, so nothing is
+	# traced and nothing is cleared.
+	has "bad record count was rejected" "mismatch in"
+	has "driver gave up on the log" "Event log drain failed: -5"
+	if dmesg | grep -q "Sending command: 0x0101"; then
+		fail "no records were cleared"
+	else
+		ok "no records were cleared"
+	fi
 	expect_quiet
 	;;
 *)
