@@ -6,7 +6,7 @@ harness:
 | suite | what it covers |
 |---|---|
 | **`dcd/`** | Dynamic Capacity: DC partition enumeration, the DPA layout rules the driver enforces, extent add/release lifecycle, tagged extent groups, and what all of that surfaces through sysfs and DAX. |
-| **`events/`** | Everything not DCD-specific. Today: the event log drain path against a misbehaving device. |
+| **`events/`** | The event log drain path, and the event interrupt itself, against a misbehaving device. |
 
 Each suite owns its `run-all.sh`, `topos/` and `guest/run-tests.sh`;
 `topo-lib.sh` at the top level is shared.
@@ -39,9 +39,16 @@ against a stock kernel or stock QEMU. Three moving parts:
 | **QEMU** | a `qemu-system-x86_64` with DCD support: `cxl-type3` `num-dc-regions`/`volatile-dc-memdev`/`dc-regions-total-size`, and the `cxl-add-dynamic-capacity` / `cxl-release-dynamic-capacity` QMP commands. t6 additionally needs `cxl-release-dynamic-capacity-status`. |
 | **guest image** | any small Debian/Ubuntu qcow2 used purely as a **userland**. |
 
-> QEMU: `https://github.com/anisa-su993/qemu-anisa/tree/tag-support-cxl-2026-03-25-draft`
-> — the branch these topologies were written against. The
-> release-status QMP command that t6 uses is that branch's tip commit.
+> QEMU: `https://github.com/anisa-su993/qemu-anisa` — the topologies were
+> written against `tag-support-cxl-2026-03-25-draft`, whose tip commit is
+> the release-status QMP command t6 uses. Two fault-injection branches sit
+> on top of it, one per suite, because neither set of knobs is upstream:
+>
+> - `dcd-tests` — malformed Get DC Configuration replies and the 256-byte
+>   mailbox. **Run `dcd/` against this one**, or t2 is a coverage test
+>   rather than a regression test.
+> - `event-tests` — the four event knobs below. Run `events/`
+>   against this one.
 
 ### The key simplification
 
@@ -124,7 +131,7 @@ naming is what keeps the NIC at `enp0s2`.
 ## Run
 
     ./dcd/run-all.sh         # dynamic capacity
-    ./events/run-all.sh     # everything else
+    ./events/run-all.sh      # event log and event interrupt
 
 Boots each topology in turn (one QEMU at a time, ssh forwarded on
 `127.0.0.1:$SSHPORT`), runs its suite, and collects TAP + dmesg under
@@ -132,9 +139,10 @@ Boots each topology in turn (one QEMU at a time, ssh forwarded on
 
     ./dcd/run-all.sh t2          # one suite
     ./dcd/run-all.sh t1 t2       # a subset, in the given order
-    ./events/run-all.sh retry-required      # same shape
+    ./events/run-all.sh retry-required   # same shape
 
-Valid names: `t1 t2 t3 t4 t5 t6 t7` for `dcd/`, `sticky-status retry-required` for `events/`.
+Valid names: `t1 t2 t3 t4 t5 t6 t7` for `dcd/`; `sticky-status`,
+`retry-required`, `bad-record-count` and `irq-storm` for `events/`.
 Wall-clock is dominated by one guest boot per suite.
 
 ---
@@ -261,18 +269,20 @@ Every case reports as a TAP skip. See the next section.
 
 ## The event suites
 
-Both cover `cxl_event_thread()`, which drains every log named in the
+All four cover `cxl_event_thread()`, which drains every log named in the
 Event Status register and repeats until that register reads zero. The
 register is device-owned and read-only (CXL r3.2 8.2.9.3.1 Table 8-203),
 so a device that mishandles it used to spin the thread forever.
 
-Each suite boots one misbehaving device, clears the guest log, injects a
-single General Media event into the informational log over QMP, and then
-asserts what the driver did with that one interrupt.
+The first three boot one misbehaving device, clear the guest log, inject
+a single General Media event into the informational log over QMP, and then
+assert what the driver did with that one interrupt. `irq-storm` is the
+exception: it has no event to inject, and its evidence is boot-time dmesg,
+so `run-all.sh` neither clears the log nor injects for it.
 
-**Both need QEMU fault-injection knobs** that are not upstream. They live
-in `hw/cxl/cxl-events.c` and are read from the environment, so one build
-serves both suites:
+**They need QEMU fault-injection knobs** that are not upstream. They live
+in `hw/cxl/cxl-events.c` on the `event-tests` branch, and are
+read from the environment, so one build serves every suite:
 
     CXL_TEST_STICKY_EVENT_STATUS=1   cxl_event_delete_head() skips the
                                      cxl_event_set_status(..., false),
@@ -280,6 +290,14 @@ serves both suites:
     CXL_TEST_EVENT_RETRY=1           cxl_event_get_records() and
                                      cxl_event_clear_records() return
                                      CXL_MBOX_RETRY_REQUIRED for every log
+    CXL_TEST_BAD_RECORD_COUNT=1      cxl_event_get_records() reports 512
+                                     records more than the payload it
+                                     returned actually holds
+    CXL_TEST_EVENT_IRQ_STORM=1       a timer raises the informational
+                                     log's MSI with every log empty, from
+                                     shortly after the host sets the event
+                                     interrupt policy until the host masks
+                                     the vector
 
 The topology scripts export the knob they need, so `run-all.sh` needs no
 extra setup.
@@ -301,6 +319,37 @@ other return code collapses to, that the driver retries a bounded number
 of times and then says so, and that it stops. The attempt count is
 asserted exactly: one log bit set means one Get per attempt, so the
 count is `CXL_EVENT_DRAIN_ATTEMPTS`.
+
+### bad-record-count — more records claimed than returned (4 checks)
+
+The device reports 512 records beyond the payload it just handed back.
+The count indexes a flexible array in a buffer sized to the mailbox
+payload, so an unvalidated count walks off the end of it, traces whatever
+is there, and hands the same bytes back in Clear Event Records. Asserts
+that the count is rejected before any record is read, that the driver
+gives up on the log with `-EIO`, that nothing was cleared, and that it
+stops.
+
+### irq-storm — the event vector screams with every log empty (6 checks)
+
+`cxl_event_thread()` is registered with no primary handler, so its
+return is what feeds `threads_handled`, which is what `note_interrupt()`
+uses to spot a screaming interrupt on a threaded handler. Returning
+IRQ_HANDLED when the Event Status register named nothing to drain means
+a device flooding its MSI vector is never detected, and the line is
+shared.
+
+QEMU raises the vector with every log empty until the kernel masks it,
+or 400000 times if it never does. `note_interrupt()` wants 100000
+interrupts before it will disable anything, so the suite asserts the
+storm actually got that far, that the kernel reported `nobody cared`,
+that the handler it named is `cxl_event_thread`, that the IRQ it
+disabled is the memdev's, and that not one of those interrupts reached
+the mailbox.
+
+Nothing lighter discriminates: IRQ_NONE is otherwise invisible from the
+guest. Against a kernel without the fix, checks 1-5 fail and the storm
+runs to its ceiling with the vector still enabled.
 
 ---
 
@@ -331,19 +380,19 @@ properties on `cxl-type3` read in `cmd_dcd_get_dyn_cap_config()` — e.g.
 `x-dc-num-regions-override` — applied to the outgoing payload only, so
 the device still realizes normally.
 
-**Mailbox payload size.** Separately, `CXL_MAILBOX_PAYLOAD_SHIFT` is
-hardcoded to 11 (2048 bytes) in `include/hw/cxl/cxl_device.h`. Eight
-partition records plus the trailing counts is 344 bytes, so on stock
-QEMU even eight partitions come back in a single command — meaning t2's
-"exactly once" assertion passes on the *old* driver too. Shrinking the
-payload to the 256-byte spec minimum (shift 8) makes the old code take
-two commands and turns t2 into a true regression test:
-
-    -#define CXL_MAILBOX_PAYLOAD_SHIFT 11
-    +#define CXL_MAILBOX_PAYLOAD_SHIFT 8
-
-Until that patch is applied, treat t2 as a coverage test rather than a
+**Mailbox payload size — already handled, but only on one branch.**
+Stock QEMU hardcodes `CXL_MAILBOX_PAYLOAD_SHIFT` to 11 (2048 bytes) in
+`include/hw/cxl/cxl_device.h`. Eight partition records plus the trailing
+counts is 344 bytes, so even eight partitions come back in a single
+command — meaning t2's "exactly once" assertion passes on the *old*
+driver too. At the 256-byte spec minimum (shift 8) only six region
+records fit per command, so the old code takes two and t2 becomes a true
 regression test.
+
+`dcd-tests` carries that change, so **run the DCD suites against that
+branch or t2 is a coverage test, not a regression test.**
+The event suites do not care either way; they want
+`event-tests`.
 
 ---
 
@@ -466,11 +515,13 @@ General:
     dcd/guest/run-tests.sh   in-guest TAP driver; takes the suite/phase
     dcd/run-all.sh           orchestrator; also drives the host half of
                              the interleaved extent suites
-    events/topos/g*.sh      one topology per general suite
+    events/topos/*.sh        one topology per event suite
     events/guest/run-tests.sh
                              in-guest TAP driver for the event suites
-    events/run-all.sh       orchestrator: boot, clear dmesg, inject one
-                             event, assert what the driver did
+    events/run-all.sh        orchestrator: boot, clear dmesg, inject one
+                             event, assert what the driver did; irq-storm
+                             skips the clear and the inject and waits for
+                             the storm to resolve instead
 
 ## References
 
