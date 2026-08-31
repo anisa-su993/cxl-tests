@@ -72,8 +72,11 @@ retry-required)
 	# picks it back out of -ENXIO.
 	has "Retry Required surfaced as -EAGAIN" \
 	    "Failed to query event records : -11"
+	# The message names the budget, so it distinguishes giving up after
+	# the retries from failing once on something non-retryable -- both
+	# used to print the same line.
 	has "driver gave up after the retry budget" \
-	    "Event log drain failed: -11"
+	    "Event log drain gave up after 3 attempts: -11"
 	# One log bit set, one Get per attempt, CXL_EVENT_DRAIN_ATTEMPTS of
 	# them. Bare "not ok" here means the bound moved.
 	expect_eq "drain was attempted 3 times" "$(mbox_count 0x0100)" "3"
