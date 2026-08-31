@@ -142,7 +142,8 @@ Boots each topology in turn (one QEMU at a time, ssh forwarded on
     ./events/run-all.sh retry-required   # same shape
 
 Valid names: `t1 t2 t3 t4 t5 t6 t7` for `dcd/`; `sticky-status`,
-`retry-required`, `bad-record-count` and `irq-storm` for `events/`.
+`retry-required`, `bad-record-count`, `endless-records` and `irq-storm`
+for `events/`.
 Wall-clock is dominated by one guest boot per suite.
 
 ---
@@ -294,6 +295,9 @@ read from the environment, so one build serves every suite:
     CXL_TEST_BAD_RECORD_COUNT=1      cxl_event_get_records() reports 512
                                      records more than the payload it
                                      returned actually holds
+    CXL_TEST_ENDLESS_RECORDS=1       cxl_event_clear_records() reports
+                                     success without removing anything,
+                                     so the log never drains
     CXL_TEST_EVENT_IRQ_STORM=1       a timer raises the informational
                                      log's MSI with every log empty, from
                                      shortly after the host sets the event
@@ -330,6 +334,22 @@ is there, and hands the same bytes back in Clear Event Records. Asserts
 that the count is rejected before any record is read, that the driver
 gives up on the log with `-EIO`, that nothing was cleared, and that it
 stops.
+
+### endless-records — a log that never drains (5 checks)
+
+The device acknowledges Clear Event Records and removes nothing, so
+every Get returns the same records. `cxl_mem_get_records_log()` loops
+while the device keeps reporting them, and nothing bounded that: the
+thread read, traced and re-cleared the same record forever.
+
+Distinct from `sticky-status`, which lies about the Event Status
+register and pins the *outer* loop. This one is honest about the
+register and wrong about the log, so it pins the inner one.
+
+The bound is asserted exactly — one Get and one Clear per pass, 128 of
+each, `CXL_EVENT_LOG_MAX_PASSES` being the number the driver names when
+it gives up. A bare failure here means the constant moved. Against a
+kernel without the bound: 0/5, with the mailbox still busy.
 
 ### irq-storm — the event vector screams with every log empty (6 checks)
 

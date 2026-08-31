@@ -80,9 +80,10 @@ declare -A TOPO=(
 	[sticky-status]=sticky-status.sh
 	[retry-required]=retry-required.sh
 	[bad-record-count]=bad-record-count.sh
+	[endless-records]=endless-records.sh
 	[irq-storm]=irq-storm.sh
 )
-ORDER="sticky-status retry-required bad-record-count irq-storm"
+ORDER="sticky-status retry-required bad-record-count endless-records irq-storm"
 
 # No args: run everything. Otherwise run only the named suites, e.g.
 #   ./run-all.sh retry-required

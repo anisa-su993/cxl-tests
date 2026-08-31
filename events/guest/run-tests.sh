@@ -37,13 +37,16 @@ mbox_count() { dmesg | grep -c "Sending command: $1"; }
 
 # The thread is bounded, so the mailbox must go quiet. A device with a
 # stuck status bit spun at ~660k commands/sec on real hardware, so any
-# growth at all over a few seconds is the bug.
+# command at all over a few seconds is the bug.
+#
+# Clear the ring rather than diffing counts across it: a real spin fills
+# the buffer, old lines scroll out, and the count plateaus at whatever
+# fits -- which reads as quiet. Every suite calls this last, so nothing
+# below depends on what is being discarded.
 expect_quiet() {
-	local before after
-	before=$(mbox_count 0x0100)
+	dmesg -C
 	sleep 3
-	after=$(mbox_count 0x0100)
-	expect_eq "event thread stopped querying the log" "$after" "$before"
+	expect_eq "event thread stopped querying the log" "$(mbox_count 0x0100)" "0"
 }
 
 case $SUITE in
@@ -77,6 +80,17 @@ bad-record-count)
 	else
 		ok "no records were cleared"
 	fi
+	expect_quiet
+	;;
+endless-records)
+	# The inner loop is bounded at CXL_EVENT_LOG_MAX_PASSES. Asserted
+	# exactly: one Get and one Clear per pass, and the bound is the
+	# number the driver names when it gives up.
+	has "driver gave up on a log that never drains" \
+	    "Still reporting records after 128 passes"
+	has "the give-up reached the event thread" "Event log drain failed: -5"
+	expect_eq "the log was read exactly 128 times" "$(mbox_count 0x0100)" "128"
+	expect_eq "and cleared exactly 128 times" "$(mbox_count 0x0101)" "128"
 	expect_quiet
 	;;
 irq-storm)
