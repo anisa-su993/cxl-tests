@@ -122,7 +122,7 @@ naming is what keeps the NIC at `enp0s2`.
 
 ### 4. Point the harness at your builds
 
-    export QEMU=/path/to/qemu-anisa/build/qemu-system-x86_64
+    export QEMU=$HOME/cxl/qemu/build/qemu-system-x86_64
     export KERNEL=/path/to/linux/arch/x86/boot/bzImage
     export IMG=/path/to/cxl-test.qcow2
 
@@ -154,9 +154,10 @@ parentheses.
 
 **Paths and environment**
 
-    QEMU          qemu-system-x86_64 binary   (~/qemu-anisa/build/...)
-    KERNEL        bzImage to boot with -kernel (~/linux/arch/x86/boot/bzImage)
-    IMG           guest rootfs qcow2           (~/img/cxl-test.qcow2)
+    QEMU          qemu-system-x86_64 binary   (~/cxl/qemu/build/...)
+    KERNEL        bzImage to boot with -kernel (~/cxl/linux/arch/x86/boot/bzImage)
+    IMG           guest rootfs image           (~/cxl/images/qemu-image-1.img)
+    IMG_FORMAT    -drive format; empty auto-detects qcow2 vs raw      ()
     ROOTDEV       guest root partition         (/dev/sda1)
     SSH_KEY       ssh identity file; empty uses your default/agent  ()
     EXTRA_APPEND  extra kernel cmdline appended to BOOTARGS         ()

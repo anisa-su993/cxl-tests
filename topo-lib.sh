@@ -6,11 +6,14 @@
 #        Extents driven from the host via: dcd_add / dcd_release / dcd_status
 
 # Configuration (override by exporting before sourcing; see README).
-QEMU=${QEMU:-$HOME/qemu-anisa/build/qemu-system-x86_64}
-KERNEL=${KERNEL:-$HOME/linux/arch/x86/boot/bzImage}
-IMG=${IMG:-$HOME/img/cxl-test.qcow2}
+QEMU=${QEMU:-$HOME/cxl/qemu/build/qemu-system-x86_64}
+KERNEL=${KERNEL:-$HOME/cxl/linux/arch/x86/boot/bzImage}
+IMG=${IMG:-$HOME/cxl/images/qemu-image-1.img}
 ROOTDEV=${ROOTDEV:-/dev/sda1}	# guest root partition (match your image)
 SSH_KEY=${SSH_KEY:-}		# ssh identity file; empty = default/agent
+# -drive format. Left to QEMU it probes, warns, and restricts writes to
+# block 0; detected from the image below unless set here.
+IMG_FORMAT=${IMG_FORMAT:-}
 EXTRA_APPEND=${EXTRA_APPEND:-}	# extra kernel cmdline appended to BOOTARGS
 SSHPORT=${SSHPORT:-27120}
 # KVM by default; ACCEL=tcg CPU_MODEL=qemu64 runs without /dev/kvm access,
@@ -49,13 +52,32 @@ cxl_acpi.dyndbg=+fplm cxl_pci.dyndbg=+fplm cxl_core.dyndbg=+fplm \
 cxl_mem.dyndbg=+fplm cxl_port.dyndbg=+fplm cxl_region.dyndbg=+fplm \
 $EXTRA_APPEND"}
 
+# img_format
+# qcow2 starts with the magic "QFI\xfb"; anything else is treated as raw.
+# Only these two matter here - the guest image is a rootfs, not a chain.
+# Read as hex: a raw image starts with NULs, which command substitution
+# strips with a warning.
+img_format() {
+	local magic
+	if [ -n "$IMG_FORMAT" ]; then
+		printf '%s' "$IMG_FORMAT"
+		return
+	fi
+	magic=$(od -A n -t x1 -N 3 "$IMG" 2>/dev/null | tr -d ' \n')
+	if [ "$magic" = "514649" ]; then
+		printf 'qcow2'
+	else
+		printf 'raw'
+	fi
+}
+
 # launch_qemu <device args...>
 # Boots in background; console to $CONSOLE_LOG, qmp on $QMPSOCK.
 launch_qemu() {
 	stop_qemu
 	rm -f "$CONSOLE_LOG"
 	"$QEMU" -smp "$SMP" -m "$MEM" -cpu "$CPU_MODEL" \
-		-drive file="$IMG" \
+		-drive file="$IMG",format="$(img_format)" \
 		-kernel "$KERNEL" \
 		-append "$BOOTARGS" \
 		-machine q35,accel=$ACCEL,cxl=on \
