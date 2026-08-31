@@ -1,10 +1,14 @@
 #!/bin/bash
-# In-guest driver for the general CXL suites. TAP-ish output on stdout.
-# Usage: run-tests.sh <suite>   (suite: sticky-status, retry-required, bad-record-count)
+# In-guest driver for the event suites. TAP-ish output on stdout.
+# Usage: run-tests.sh <suite>
+#   suite: sticky-status, retry-required, bad-record-count, irq-storm
 #
-# Both suites are read from dmesg. run-all.sh clears the log, injects one
-# event over QMP, waits for the event thread to settle, then calls this.
-# Everything asserted below therefore belongs to that single interrupt.
+# Every suite is read from dmesg. For the first three run-all.sh clears the
+# log, injects one event over QMP, waits for the event thread to settle,
+# then calls this, so everything asserted below belongs to that one
+# interrupt. irq-storm is different: its storm runs during boot and is over
+# before ssh is up, so the log is not cleared and the evidence is boot-time
+# dmesg.
 
 SUITE=${1:-sticky-status}
 PASS=0; FAIL=0; N=0
@@ -65,6 +69,64 @@ bad-record-count)
 		ok "no records were cleared"
 	fi
 	expect_quiet
+	;;
+irq-storm)
+	# note_interrupt() wants 100000 interrupts before it will disable
+	# anything, so first prove the storm actually got that far. A pass
+	# on a vector that was never hammered means nothing.
+	irq_line() { grep "^ *$1:" /proc/interrupts; }
+	irq_count() { # sum the per-cpu columns; the trailing ones are names
+		irq_line "$1" | awk '{s=0; for (i=2; i<=NF; i++) if ($i ~ /^[0-9]+$/) s+=$i; print s+0}'
+	}
+
+	# The disabled irq names itself, and it is the one to follow into
+	# /proc/interrupts.
+	irq=$(dmesg | sed -n 's/.*Disabling IRQ #\([0-9]\+\).*/\1/p' | tail -1)
+	if [ -n "$irq" ]; then
+		ok "the screaming vector was disabled (IRQ $irq)"
+	else
+		fail "the screaming vector was disabled (no 'Disabling IRQ #' in dmesg)"
+	fi
+
+	has "spurious interrupts were reported" "nobody cared"
+
+	# __report_bad_irq() dumps the handler list right after the "nobody
+	# cared" line; the threaded handler named there is what ties the
+	# disabled vector to the CXL event path.
+	if dmesg | grep -A40 "nobody cared" | grep -q "cxl_event_thread"; then
+		ok "the disowned handler is cxl_event_thread"
+	else
+		fail "the disowned handler is cxl_event_thread"
+	fi
+
+	if [ -n "$irq" ]; then
+		bdf=$(ls /sys/bus/pci/drivers/cxl_pci/ 2>/dev/null \
+			| grep -E '^[0-9a-f]{4}:' | head -1)
+		if [ -n "$bdf" ] && irq_line "$irq" | grep -qF "$bdf"; then
+			ok "IRQ $irq belongs to the CXL memdev ($bdf)"
+		else
+			fail "IRQ $irq belongs to the CXL memdev (got '$(irq_line "$irq")')"
+		fi
+
+		count=$(irq_count "$irq")
+		if [ "${count:-0}" -ge 99000 ]; then
+			ok "the vector really was stormed ($count interrupts)"
+		else
+			fail "the vector really was stormed (only $count interrupts)"
+		fi
+	else
+		fail "IRQ belongs to the CXL memdev (no irq to check)"
+		fail "the vector really was stormed (no irq to check)"
+	fi
+
+	# Every one of those interrupts found the Event Status register
+	# empty, so none of them should have reached the mailbox. Probe
+	# drains all four logs once unconditionally, hence the slack.
+	if [ "$(mbox_count 0x0100)" -le 8 ]; then
+		ok "the storm never reached the mailbox"
+	else
+		fail "the storm never reached the mailbox ($(mbox_count 0x0100) Get Event Records)"
+	fi
 	;;
 *)
 	echo "unknown suite '$SUITE'" >&2
