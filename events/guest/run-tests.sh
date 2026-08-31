@@ -13,6 +13,15 @@
 SUITE=${1:-sticky-status}
 PASS=0; FAIL=0; N=0
 
+# Every suite needs a CXL memdev. Without one -- CXL built as modules,
+# which this harness never installs into the guest -- there is no event
+# thread to interrupt, and every assertion below fails as though the
+# driver were broken. Bail out loudly instead.
+if [ ! -d /sys/bus/cxl/devices ] || [ -z "$(ls -A /sys/bus/cxl/devices 2>/dev/null)" ]; then
+	echo "Bail out! no CXL memdev; kernel needs CONFIG_CXL_*=y (the harness installs no modules)"
+	exit 2
+fi
+
 ok()   { N=$((N+1)); PASS=$((PASS+1)); echo "ok $N - $1"; }
 fail() { N=$((N+1)); FAIL=$((FAIL+1)); echo "not ok $N - $1"; }
 expect_eq() { # expect_eq <desc> <actual> <expected>
@@ -99,24 +108,31 @@ irq-storm)
 		fail "the disowned handler is cxl_event_thread"
 	fi
 
-	if [ -n "$irq" ]; then
-		bdf=$(ls /sys/bus/pci/drivers/cxl_pci/ 2>/dev/null \
-			| grep -E '^[0-9a-f]{4}:' | head -1)
-		if [ -n "$bdf" ] && irq_line "$irq" | grep -qF "$bdf"; then
-			ok "IRQ $irq belongs to the CXL memdev ($bdf)"
-		else
-			fail "IRQ $irq belongs to the CXL memdev (got '$(irq_line "$irq")')"
-		fi
+	bdf=$(ls /sys/bus/pci/drivers/cxl_pci/ 2>/dev/null \
+		| grep -E '^[0-9a-f]{4}:' | head -1)
 
-		count=$(irq_count "$irq")
-		if [ "${count:-0}" -ge 99000 ]; then
-			ok "the vector really was stormed ($count interrupts)"
-		else
-			fail "the vector really was stormed (only $count interrupts)"
-		fi
+	if [ -z "$irq" ]; then
+		fail "IRQ belongs to the CXL memdev (nothing was disabled)"
+	elif [ -n "$bdf" ] && irq_line "$irq" | grep -qF "$bdf"; then
+		ok "IRQ $irq belongs to the CXL memdev ($bdf)"
 	else
-		fail "IRQ belongs to the CXL memdev (no irq to check)"
-		fail "the vector really was stormed (no irq to check)"
+		fail "IRQ $irq belongs to the CXL memdev (got '$(irq_line "$irq")')"
+	fi
+
+	# Counted from the device's own vectors, not from the disabled irq:
+	# when nothing was disabled this is the number that says whether the
+	# storm happened at all. Zero means QEMU never fired (wrong branch,
+	# stale build, or the knob never reached the process); a large count
+	# means it fired and the kernel claimed every one of them.
+	storm=0
+	for v in $(grep -F "$bdf" /proc/interrupts 2>/dev/null | sed 's/ *\([0-9]\+\):.*/\1/'); do
+		c=$(irq_count "$v")
+		[ "${c:-0}" -gt "$storm" ] && storm=$c
+	done
+	if [ "$storm" -ge 99000 ]; then
+		ok "the vector really was stormed ($storm interrupts)"
+	else
+		fail "the vector really was stormed (peak vector saw $storm interrupts)"
 	fi
 
 	# Every one of those interrupts found the Event Status register

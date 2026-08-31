@@ -434,6 +434,10 @@ offset/len and takes the tag.
 | `launch failed`, `backend size is not multiple of region len` | `DC_SIZE` is not a multiple of `NUM_DC_REGIONS * 256M` | resize; QEMU requires each region 256M-aligned |
 | `launch failed`, `DC region base not aligned` | static capacity does not end on a 256M boundary | fix `VMEM_SIZE + PMEM_SIZE` |
 | `Bail out! no CXL memdev found` | CXL built as modules, or the device did not probe | rebuild `=y`; check `console.log` |
+| `Bail out! no CXL memdev; kernel needs CONFIG_CXL_*=y` from an `events/` suite | same cause: the `bzImage` was built `=m`. The harness installs no modules, so there is no CXL bus at all in the guest | `grep -E '^CONFIG_CXL' .config`; rebuild `=y` |
+| `irq-storm` fails with `peak vector saw 0 interrupts` | QEMU never fired: wrong branch, stale build, or the knob did not reach the process | `strings $QEMU \| grep CXL_TEST_EVENT_IRQ_STORM`; `tr '\0' '\n' < /proc/$(cat $RUNDIR/qemu.pid)/environ \| grep CXL_TEST` |
+| `irq-storm` fails but the peak vector saw ~400000 interrupts | the storm worked; the kernel claimed every interrupt, so it lacks the IRQ_NONE fix | check the branch behind `KERNEL`, and that the `bzImage` postdates it |
+| Kernel panic, `Unable to mount root fs on unknown-block(8,1)`, partition list shows `sda` but no `sda1` | `ROOTDEV` wrong for a whole-disk image | `export ROOTDEV=/dev/sda` **before** sourcing `topo-lib.sh` |
 | "Get DC Configuration issued exactly once" fails with 0 | dyndbg off | `CONFIG_DYNAMIC_DEBUG=y`; the cmdline already sets `cxl_pci.dyndbg=+fplm` |
 | "begins at end of static capacity" skips | no DPA dyndbg lines | same as above, for `cxl_core` |
 | extent counts are 0 in t5b | kernel has only the prep series | the extent suites need the full DCD series |
