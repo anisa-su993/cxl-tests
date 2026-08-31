@@ -13,6 +13,9 @@
 SUITE=${1:-sticky-status}
 PASS=0; FAIL=0; N=0
 
+# Stale from a previous suite: /tmp is on disk in the guest image.
+rm -f /tmp/dmesg-pre-quiet.log
+
 # Every suite needs a CXL memdev. Without one -- CXL built as modules,
 # which this harness never installs into the guest -- there is no event
 # thread to interrupt, and every assertion below fails as though the
@@ -43,8 +46,14 @@ mbox_count() { dmesg | grep -c "Sending command: $1"; }
 # the buffer, old lines scroll out, and the count plateaus at whatever
 # fits -- which reads as quiet. Every suite calls this last, so nothing
 # below depends on what is being discarded.
+#
+# Clearing the ring would also throw away the log run-all.sh collects for
+# post-mortem, so snapshot it first and leave it where run-all.sh can
+# find it.
+DMESG_SNAPSHOT=/tmp/dmesg-pre-quiet.log
 expect_quiet() {
-	dmesg -C
+	dmesg > "$DMESG_SNAPSHOT"
+	dmesg -C >/dev/null
 	sleep 3
 	expect_eq "event thread stopped querying the log" "$(mbox_count 0x0100)" "0"
 }

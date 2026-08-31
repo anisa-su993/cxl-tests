@@ -71,7 +71,10 @@ run_suite() { # run_suite <topo-script> <suite>
 	guest_ssh "bash /tmp/run-tests.sh $suite" | tee -a "$OUT/$suite.tap"
 	rc=${PIPESTATUS[0]}
 
-	guest_ssh "dmesg" > "$OUT/$suite.dmesg" 2>/dev/null
+	# expect_quiet clears the ring, so prefer the snapshot it leaves
+	# behind; suites that never call it just have the live ring.
+	guest_ssh "cat /tmp/dmesg-pre-quiet.log 2>/dev/null; dmesg" \
+		> "$OUT/$suite.dmesg" 2>/dev/null
 	[ "$rc" -ne 0 ] && TOTAL_FAIL=$((TOTAL_FAIL+1))
 	stop_qemu
 }
