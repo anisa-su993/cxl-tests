@@ -1,6 +1,7 @@
 #!/bin/bash
 # In-guest CXL Dynamic Capacity test driver. TAP-ish output on stdout.
-# Usage: run-tests.sh <suite>   (suite: t1..t8, or a phase: t5b, t6b, t8c)
+# Usage: run-tests.sh <suite> [case]   (suite: t1..t8, or a phase: t5b, t6b,
+#        t8c; t7 takes the malformed-reply case name as its second argument)
 #
 # Host-side phases (extent add/release over QMP) are driven from
 # run-all.sh; this script provides the guest halves as separate suites so
@@ -8,6 +9,7 @@
 # added extents, and so on.
 
 SUITE=${1:-t1}
+CASE=${2:-}	# t7 only: which malformed-reply case this guest was booted with
 CXL=/sys/bus/cxl/devices
 DAX=/sys/bus/dax/devices
 STATE=/tmp/dcd-state
@@ -82,6 +84,12 @@ dc_partitions_checked() {
 }
 dc_trace_available() {
 	dmesg | grep -q "Adding dynamic ram partition"
+}
+# The cxl_core dyndbg trace is present whenever the read loop logged a
+# "Read N/M DC partitions" line, which it does whether or not partition 0
+# then configures; t7 needs that distinction.
+dc_read_trace_available() {
+	dmesg | grep -qE "Read [0-9]+/[0-9]+ DC partitions"
 }
 
 ep_decoder_for_mem() { # memN -> endpoint decoderX.Y name
@@ -398,30 +406,54 @@ t8g)	# Phase G: one chain naming both whole groups must be accepted.
 	;;
 
 # ---------------------------------------------------------------------
-t7)	# Malformed Get DC Configuration payloads.
+t7)	# One malformed Get DC Configuration reply per boot; run-all.sh
+	# picks the CXL_TEST_* knob and passes the case name here. Each case
+	# names the message the driver must log (fixed string, grep -F) and
+	# whether DCD may end up configured. Every rejecting case must leave
+	# the memdev attached with its static capacity.
 	#
-	# Not reachable on the QEMU branch this suite targets: DC regions are
-	# built by cxl_create_dc_regions() from num-dc-regions and the backend
-	# size, with a hardcoded 2M block size, decode_len == region_len, and
-	# bases derived contiguously from static capacity. There is no
-	# property or environment hook that lets a topology emit a bad field,
-	# so every case below needs a QEMU patch first. See README, "The
-	# validation matrix needs a QEMU patch".
-	for c in "invalid block size (not a power of 2)" \
-		 "invalid block size (not a multiple of 0x40)" \
-		 "zero decode length" \
-		 "zero length" \
-		 "length exceeds decode length" \
-		 "length not a multiple of block size" \
-		 "base not aligned to 256M" \
-		 "DSMAD handle wider than 8 bits" \
-		 "0 partitions available" \
-		 "9 partitions available" \
-		 "DC partition 0 overlapping static capacity" \
-		 "DC partition 0 leaving a gap above static capacity"; do
-		skip "$c disables DCD and keeps static capacity" \
-		     "needs QEMU support for malformed Get DC Config"
-	done
+	# "dbg:" marks a dev_dbg() line that needs cxl_core.dyndbg=+fplm; it
+	# is skipped, not failed, when the trace is absent.
+	case $CASE in
+	baseline)        want=yes; msg="" ;;
+	unavail-tail)    want=yes; msg="" ;;
+	unavail-all)     want=no;  msg="dbg:Partition 0 unavailable for DC" ;;
+	overlap-dc)      want=yes; msg="" ;;
+	gap-dc)          want=yes; msg="" ;;
+	blksize-trunc)   want=no;  msg="DC partition 0 invalid block size 0x100000040" ;;
+	blksize-line)    want=no;  msg="DC partition 0 invalid block size 0x30" ;;
+	base-unaligned)  want=no;  msg="DC partition 0 base 0xa0001000 not aligned to 256M" ;;
+	handle-9bit)     want=no;  msg="DSMAD handle 0x100 exceeds the 8 bit CDAT DSMAD handle" ;;
+	numreg-zero)     want=no;  msg="Device reported no DC partitions" ;;
+	numreg-nine)     want=yes; msg="dbg:Read 5/9 DC partitions" ;;
+	static-gap)      want=no;  msg="DC partition 0 base 0xb0000000 leaves a gap from static capacity ending at 0xa0000000" ;;
+	static-overlap)  want=no;  msg="DC partition 0 base 0x90000000 overlaps static capacity ending at 0xa0000000" ;;
+	zero-decode)     want=no;  msg="DC partition 0 zero decode length" ;;
+	decode-overflow) want=no;  msg="DC partition 0 decode length 0x1000000000 overflows" ;;
+	dpa-overflow)    want=no;  msg="DC partition 0 size 0xfffffffff0000000 overflows DPA space ending at 0xa0000000" ;;
+	*)	echo "Bail out! unknown t7 case '$CASE'"; exit 1 ;;
+	esac
+
+	echo "# t7 case $CASE"
+	if [ -n "$msg" ]; then
+		if [ "${msg#dbg:}" != "$msg" ] && ! dc_read_trace_available; then
+			skip "$CASE: driver logs '${msg#dbg:}'" \
+			     "dev_dbg line (needs cxl_core.dyndbg=+fplm)"
+		else
+			check "$CASE: driver logs '${msg#dbg:}'" \
+				bash -c 'dmesg | grep -qF "$1"' _ "${msg#dbg:}"
+		fi
+	fi
+	expect_eq "$CASE: dynamic_ram_1 configured = $want" \
+		"$([ -d $CXL/$mem/dynamic_ram_1 ] && echo yes || echo no)" "$want"
+	expect_ne "$CASE: memdev keeps its static capacity" \
+		"$(( $(part_size "$mem" ram) + $(part_size "$mem" pmem) ))" 0
+	if [ "$want" = yes ]; then
+		expect_eq "$CASE: dynamic_ram_1 is one 512M partition" \
+			"$(part_size "$mem" dynamic_ram_1)" $((512 * 1024 * 1024))
+		check "$CASE: no partition-0 validation error" \
+			bash -c '! dmesg | grep -qE "DC partition 0 (invalid|zero|base|size|decode length)"'
+	fi
 	;;
 
 *)

@@ -19,12 +19,11 @@ TAP driver over ssh, and collects TAP + dmesg. Seven suites cover the
 enumeration contract (partition count, contiguity, static-capacity
 shapes), the extent lifecycle, and tag groups.
 
-> **Scope.** The suites split cleanly in two. **Enumeration** (t1–t4) is
-> fully emulated and is the half that guards the prep series. **Extents**
-> (t5, t6) exercise the add/release path that QEMU models well. The
-> **malformed-payload matrix** (t7) is the half QEMU cannot reach today —
-> see "The validation matrix needs a QEMU patch" below. t7 reports its
-> cases as TAP skips rather than pretending to cover them.
+> **Scope.** **Enumeration** (t1–t4) and the **malformed-payload matrix**
+> (t7) guard the prep series; t7 needs the fault-injection knobs on the
+> `dcd-tests` QEMU branch (see "Fault injection" below). **Extents**
+> (t5, t6, t8) exercise the add/release path that QEMU models well, and
+> t8 needs the release semantics of the full series.
 
 ---
 
@@ -45,8 +44,8 @@ against a stock kernel or stock QEMU. Three moving parts:
 > on top of it, one per suite, because neither set of knobs is upstream:
 >
 > - `dcd-tests` — malformed Get DC Configuration replies and the 256-byte
->   mailbox. **Run `dcd/` against this one**, or t2 is a coverage test
->   rather than a regression test.
+>   mailbox. **Run `dcd/` against this one**: t7 cannot run without it,
+>   and t2 is a coverage test rather than a regression test.
 > - `event-tests` — the four event knobs below. Run `events/`
 >   against this one.
 
@@ -278,9 +277,32 @@ Needs the release semantics from the full DCD series ("Enforce tag-group
 semantics" and the staged release chain); against the prep series alone
 it fails from phase C onward by design.
 
-### t7 — malformed Get DC Configuration payloads (12 skips)
+### t7 — malformed Get DC Configuration payloads (16 cases, 54 checks)
 
-Every case reports as a TAP skip. See the next section.
+    rp0 -- mem0     same static capacity, 8 x 512M DC regions, one field
+                    of the Get DC Configuration reply corrupted per boot
+
+The per-field validation matrix. Each case boots the t2 topology with one
+`CXL_TEST_*` knob from the `dcd-tests` QEMU branch set in QEMU's
+environment (see "Fault injection" below), so the device realizes
+normally and only the outgoing payload is wrong. The guest asserts the
+driver logged the message naming the bad field, whether `dynamic_ram_1`
+configured, and that the memdev kept its static capacity either way.
+
+Rejecting cases: block size not a power of two (including the 32-bit
+truncation shape `0x100000040`) or not a multiple of 0x40; zero decode
+length; decode length that overflows the 256M multiply, and one that
+survives it but overflows the DPA total; base not 256M aligned; base
+overlapping or leaving a gap above static capacity; a DSMAD handle wider
+than 8 bits; zero available partitions; partition 0 reported unavailable.
+
+Cases that must not reject: nine advertised partitions (clamped to eight),
+partitions above 0 unavailable or malformed (only partition 0 is
+validated).
+
+`T7_CASES="numreg-zero dpa-overflow" ./dcd/run-all.sh t7` runs a subset;
+the case names are the keys of `T7_ALL` in `dcd/run-all.sh`. Each case
+is one guest boot, so the full matrix takes several minutes.
 
 ---
 
@@ -389,48 +411,34 @@ runs to its ceiling with the vector still enabled.
 
 ---
 
-## The validation matrix needs a QEMU patch
+## Fault injection
 
-The prep series' per-field validation — bad block size, zero decode
-length, length exceeding decode length, unaligned base, an out-of-range
-partition count — is the part with the most error paths and the least
-emulation. **None of it is reachable on the QEMU branch above.**
+Stock QEMU builds every DC region from `num-dc-regions` and the backend
+size, with a hardcoded 2 MiB block size, `decode_len == region_len`,
+contiguous bases and equal sizes, and no way to emit a bad field. The
+`dcd-tests` branch of `https://github.com/anisa-su993/qemu-anisa` adds a
+test-only commit that reads these from QEMU's environment in
+`cmd_dcd_get_dyn_cap_config()` and applies them to the outgoing payload
+only:
 
-`cxl_create_dc_regions()` in `hw/mem/cxl_type3.c` builds every DC region
-from `num-dc-regions` and the backend size, with:
+    CXL_TEST_UNAVAIL=N    regions >= N report the all-zero (unavailable) record
+    CXL_TEST_BASE=N:V     region N reports base V
+    CXL_TEST_DECODE=N:V   region N reports decode length V, in 256M units
+    CXL_TEST_LEN=N:V      region N reports length V
+    CXL_TEST_BLKSIZE=N:V  region N reports block size V
+    CXL_TEST_HANDLE=N:V   region N reports DSMAD handle V
+    CXL_TEST_NUMREG=V     the reply advertises V available regions
 
-- block size hardcoded to 2 MiB,
-- `decode_len` always equal to `region_len`,
-- bases derived contiguously from the end of static capacity,
-- all regions equal in size.
+The same commit drops `CXL_MAILBOX_PAYLOAD_SHIFT` to 8, the 256-byte spec
+minimum. Eight partition records plus the trailing counts do not fit, so
+the driver's multi-command read path is exercised: five records come back
+in the first reply and three in the second, which is what t2's "only
+partition 0 is validated" assertion runs against.
 
-There is no device property and no environment hook that lets a topology
-emit a bad field, so a topology cannot construct any of these cases. t7
-enumerates them as skips so the gap is visible in the TAP output rather
-than silently absent.
-
-To close it, QEMU needs a way to corrupt one field of one region's Get
-DC Config record. The smallest useful change is a set of `x-dc-*`
-properties on `cxl-type3` read in `cmd_dcd_get_dyn_cap_config()` — e.g.
-`x-dc-bad-block-size`, `x-dc-zero-decode-len`, `x-dc-base-offset`,
-`x-dc-num-regions-override` — applied to the outgoing payload only, so
-the device still realizes normally.
-
-**Mailbox payload size — already handled, but only on one branch.**
-Stock QEMU hardcodes `CXL_MAILBOX_PAYLOAD_SHIFT` to 11 (2048 bytes) in
-`include/hw/cxl/cxl_device.h`. Eight partition records plus the trailing
-counts is 344 bytes, so even eight partitions come back in a single
-command — meaning t2's "exactly once" assertion passes on the *old*
-driver too. At the 256-byte spec minimum (shift 8) only six region
-records fit per command, so the old code takes two and t2 becomes a true
-regression test.
-
-`dcd-tests` carries that change, so **run the DCD suites against that
-branch or t2 is a coverage test, not a regression test.**
-The event suites do not care either way; they want
-`event-tests`.
-
----
+`CXL_TEST_NUMREG` only rewrites the count byte; the device still emits as
+many records as it has regions, so "nine partitions" tests the driver's
+clamp, not a device with a ninth record. QEMU caps `num-dc-regions` at
+eight, so a real ninth record needs a further QEMU change.
 
 ## Running one suite by hand
 
@@ -473,7 +481,8 @@ offset/len and takes the tag.
 | `irq-storm` fails with `peak vector saw 0 interrupts` | QEMU never fired: wrong branch, stale build, or the knob did not reach the process | `strings $QEMU \| grep CXL_TEST_EVENT_IRQ_STORM`; `tr '\0' '\n' < /proc/$(cat $RUNDIR/qemu.pid)/environ \| grep CXL_TEST` |
 | `irq-storm` fails but the peak vector saw ~400000 interrupts | the storm worked; the kernel claimed every interrupt, so it lacks the IRQ_NONE fix | check the branch behind `KERNEL`, and that the `bzImage` postdates it |
 | Kernel panic, `Unable to mount root fs on unknown-block(8,1)`, partition list shows `sda` but no `sda1` | `ROOTDEV` wrong for a whole-disk image | `export ROOTDEV=/dev/sda` **before** sourcing `topo-lib.sh` |
-| "Get DC Configuration issued exactly once" fails with 0 | dyndbg off | `CONFIG_DYNAMIC_DEBUG=y`; the cmdline already sets `cxl_pci.dyndbg=+fplm` |
+| "only partition 0 is validated" skips, or t7 skips its dev_dbg checks | dyndbg off | `CONFIG_DYNAMIC_DEBUG=y`; the cmdline already sets `cxl_core.dyndbg=+fplm` |
+| t7 `launch failed`, or a case configures DCD that should not | QEMU lacks the `CXL_TEST_*` knobs | build the `dcd-tests` branch; `strings $QEMU \| grep CXL_TEST_NUMREG` |
 | "begins at end of static capacity" skips | no DPA dyndbg lines | same as above, for `cxl_core` |
 | extent counts are 0 in t5b | kernel has only the prep series | the extent suites need the full DCD series |
 | `guest failed to come up`, console ends in `Unable to mount root fs` | wrong root device | set `ROOTDEV` |
@@ -523,15 +532,16 @@ General:
 
 ## Emulation limits (can't be tested here)
 
-- No malformed Get DC Config payloads (see above) — the whole per-field
-  validation matrix.
-- Mailbox payload size is fixed at 2048 bytes without a patch, so the
-  multi-round read path cannot be provoked.
+- A device that actually returns more than eight partition records:
+  QEMU caps `num-dc-regions` at eight, so only the advertised count can
+  be pushed past it.
+- Tag-based release under the `volatile-dc-memdev` topology: QEMU's Add
+  Response handler stores accepted extents with a null tag in that mode,
+  so a tag-based release matches nothing and no event reaches the guest.
+  t6's final phase fails for that reason until QEMU is fixed.
 - No DCD event-interrupt coalescing behaviour: QEMU raises the event
   interrupt synchronously, so the driver's drain loop is exercised only
   in its trivial shape.
-- Block size is a single hardcoded value, so the block-size validation
-  and the 32-bit `is_power_of_2()` truncation case are unreachable.
 
 ## Adding a suite
 
@@ -551,7 +561,9 @@ General:
                              suites: config knobs, boot args, ssh/scp/qmp
                              helpers, DCD extent helpers, event
                              injection, boot-id staleness guard
-    dcd/topos/t*.sh          one topology per DCD suite (see The suites)
+    dcd/topos/t*.sh          one topology per DCD suite (see The suites);
+                             t7-dcd-fault.sh takes FAULT="CXL_TEST_X=V"
+                             and boots one malformed reply
     dcd/guest/run-tests.sh   in-guest TAP driver; takes the suite/phase
     dcd/run-all.sh           orchestrator; also drives the host half of
                              the interleaved extent suites

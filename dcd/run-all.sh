@@ -46,6 +46,56 @@ host_ok() {
 	fi
 }
 
+# t7: one guest boot per malformed Get DC Configuration reply. Each entry
+# is <case>=<CXL_TEST knob>; the guest driver holds the matching expectation
+# (which message names the bad field, and whether DCD may configure).
+# Static capacity ends at 0xa0000000; DC partitions are 512M each from there.
+T7_ALL="baseline= \
+	unavail-tail=CXL_TEST_UNAVAIL=1 \
+	unavail-all=CXL_TEST_UNAVAIL=0 \
+	overlap-dc=CXL_TEST_BASE=1:0xa0000000 \
+	gap-dc=CXL_TEST_BASE=2:0x120000000 \
+	blksize-trunc=CXL_TEST_BLKSIZE=0:0x100000040 \
+	blksize-line=CXL_TEST_BLKSIZE=0:0x30 \
+	base-unaligned=CXL_TEST_BASE=0:0xa0001000 \
+	handle-9bit=CXL_TEST_HANDLE=0:0x100 \
+	numreg-zero=CXL_TEST_NUMREG=0 \
+	numreg-nine=CXL_TEST_NUMREG=9 \
+	static-gap=CXL_TEST_BASE=0:0xb0000000 \
+	static-overlap=CXL_TEST_BASE=0:0x90000000 \
+	zero-decode=CXL_TEST_DECODE=0:0 \
+	decode-overflow=CXL_TEST_DECODE=0:0x1000000000 \
+	dpa-overflow=CXL_TEST_DECODE=0:0xfffffffff"
+# T7_CASES="numreg-zero dpa-overflow" runs a subset.
+T7_CASES=${T7_CASES:-}
+
+run_t7() { # run_t7 <topo-script>
+	local topo=$1 entry name knob rc=0 tap=$OUT/t7.tap
+	echo "=== t7 ($(basename "$topo")) ==="
+	: > "$tap"
+	for entry in $T7_ALL; do
+		name=${entry%%=*}; knob=${entry#*=}
+		if [ -n "$T7_CASES" ] && ! [[ " $T7_CASES " == *" $name "* ]]; then
+			continue
+		fi
+		echo "--- t7 case $name: ${knob:-clean} ---" | tee -a "$tap"
+		if ! FAULT="$knob" "$topo"; then
+			echo "not ok - $name: launch failed" | tee -a "$tap"; rc=1; continue
+		fi
+		if ! wait_for_guest "${BOOT_TIMEOUT:-180}"; then
+			echo "not ok - $name: guest boot failed" | tee -a "$tap"; rc=1
+			stop_qemu; continue
+		fi
+		guest_scp "$SUITE_DIR/guest/run-tests.sh" root@localhost:/tmp/ \
+			>/dev/null
+		guest_ssh "bash /tmp/run-tests.sh t7 $name" | tee -a "$tap"
+		[ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
+		guest_ssh "dmesg" > "$OUT/t7-$name.dmesg" 2>/dev/null
+		stop_qemu
+	done
+	[ "$rc" -ne 0 ] && TOTAL_FAIL=$((TOTAL_FAIL+1))
+}
+
 run_suite() { # run_suite <topo-script> <suite>
 	local topo=$1 suite=$2 rc=0
 	echo "=== $suite ($(basename "$topo")) ==="
@@ -211,7 +261,7 @@ declare -A TOPO=(
 	[t4]=t4-dcd-nostatic.sh
 	[t5]=t5-dcd-extents.sh
 	[t6]=t6-dcd-tags.sh
-	[t7]=t1-dcd-basic.sh
+	[t7]=t7-dcd-fault.sh
 	[t8]=t8-dcd-release-semantics.sh
 )
 # Enumeration first: the extent suites only mean something once the
@@ -228,7 +278,11 @@ for s in $SUITES; do
 		echo "unknown suite '$s' (choices: $ORDER)" >&2
 		exit 2
 	fi
-	run_suite "$SUITE_DIR/topos/$topo" "$s"
+	if [ "$s" = t7 ]; then
+		run_t7 "$SUITE_DIR/topos/$topo"
+	else
+		run_suite "$SUITE_DIR/topos/$topo" "$s"
+	fi
 done
 
 echo "==================================================="
