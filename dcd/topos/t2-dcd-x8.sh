@@ -5,18 +5,18 @@
 #     cxl-rp (rp0)
 #       cxl-type3 (mem0: 2G ram + 512M pmem static, 8 x 512M DC regions)
 #
-# The regression topology for "read partition 0 only". Before that rework
-# the driver walked all eight partitions, which on a small mailbox payload
-# took two Get DC Configuration commands; it must now take exactly one
-# regardless of how many partitions the device reports.
+# The regression topology for "validate partition 0 only". Before that
+# rework the driver validated all eight partitions, so a defect in one
+# Linux never maps disabled DCD. All eight are still read to complete the
+# enumeration -- on the 256 byte mailbox that takes two Get DC
+# Configuration commands -- but only partition 0 is checked.
 #
 # 4G across 8 regions = 512M each, laid out contiguously from 0xa0000000.
 CXL_TESTS_DIR="$(readlink -f "$(dirname "$0")/../..")"
-source "$CXL_TESTS_DIR/topo-lib.sh"
-
 NUM_DC_REGIONS=${NUM_DC_REGIONS:-8}
 DC_SIZE=${DC_SIZE:-4G}
 
+source "$CXL_TESTS_DIR/topo-lib.sh"
 launch_qemu \
 	-object memory-backend-ram,id=vmem0,size=$VMEM_SIZE \
 	-object memory-backend-file,id=pmem0,mem-path=$RUNDIR/pmem0,size=$PMEM_SIZE,share=on \

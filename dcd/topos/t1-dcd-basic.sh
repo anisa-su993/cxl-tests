@@ -9,11 +9,10 @@
 # partition 0 must begin - cxl_configure_dcd() requires the first DC
 # partition to meet the end of static capacity.
 CXL_TESTS_DIR="$(readlink -f "$(dirname "$0")/../..")"
-source "$CXL_TESTS_DIR/topo-lib.sh"
-
 NUM_DC_REGIONS=${NUM_DC_REGIONS:-1}
 DC_SIZE=${DC_SIZE:-512M}
 
+source "$CXL_TESTS_DIR/topo-lib.sh"
 launch_qemu \
 	-object memory-backend-ram,id=vmem0,size=$VMEM_SIZE \
 	-object memory-backend-file,id=pmem0,mem-path=$RUNDIR/pmem0,size=$PMEM_SIZE,share=on \

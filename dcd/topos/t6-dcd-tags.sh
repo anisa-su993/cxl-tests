@@ -11,11 +11,10 @@
 # asserts group semantics and per-extent uuid/tag exposure.
 #
 CXL_TESTS_DIR="$(readlink -f "$(dirname "$0")/../..")"
-source "$CXL_TESTS_DIR/topo-lib.sh"
-
 NUM_DC_REGIONS=${NUM_DC_REGIONS:-1}
 DC_SIZE=${DC_SIZE:-2G}
 
+source "$CXL_TESTS_DIR/topo-lib.sh"
 launch_qemu \
 	-object memory-backend-ram,id=vmem0,size=$VMEM_SIZE \
 	-object memory-backend-file,id=pmem0,mem-path=$RUNDIR/pmem0,size=$PMEM_SIZE,share=on \

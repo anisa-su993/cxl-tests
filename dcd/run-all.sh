@@ -14,6 +14,11 @@ OUT=${OUT:-$RUNDIR/results}
 mkdir -p "$OUT"
 TOTAL_FAIL=0
 
+# A CXL extent tag is a 16-byte UUID. qemu_uuid_parse() in
+# hw/mem/cxl_type3.c does not check its return, so a non-UUID string
+# silently becomes an all-zero tag and every extent lands in its own group.
+GRP1_TAG=${GRP1_TAG:-0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}
+GRP2_TAG=${GRP2_TAG:-7c6b5a49-3827-4615-9a0b-1c2d3e4f5061}
 MiB=$((1024 * 1024))
 
 # guest_phase <suite> <tapfile> <append?>
@@ -68,14 +73,14 @@ run_suite() { # run_suite <topo-script> <suite>
 
 			echo "--- t5 phase C: release one extent ---" | tee -a "$OUT/$suite.tap"
 			host_ok "release extent 0" \
-				dcd_release 0 0 $((16 * MiB)) "" prescriptive true \
+				dcd_release 0 0 $((16 * MiB)) "" prescriptive false \
 				| tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t5c "$OUT/$suite.tap" append || rc=1
 
 			echo "--- t5 phase D: release the rest ---" | tee -a "$OUT/$suite.tap"
 			host_ok "release extent 1" \
-				dcd_release 0 $((32 * MiB)) $((16 * MiB)) "" prescriptive true \
+				dcd_release 0 $((32 * MiB)) $((16 * MiB)) "" prescriptive false \
 				| tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t5d "$OUT/$suite.tap" append || rc=1
@@ -88,10 +93,10 @@ run_suite() { # run_suite <topo-script> <suite>
 			echo "--- t6 phase B: add a two-extent tag group ---" \
 				| tee -a "$OUT/$suite.tap"
 			{
-				host_ok "add tagged extent (offset 0, 16M, tag grp1)" \
-					dcd_add 0 0 $((16 * MiB)) grp1
-				host_ok "add tagged extent (offset 32M, 16M, tag grp1)" \
-					dcd_add 0 $((32 * MiB)) $((16 * MiB)) grp1
+				host_ok "add two-extent group (0+32M, 16M each, tag grp1)" \
+					dcd_add_group 0 "$GRP1_TAG" \
+						0 $((16 * MiB)) \
+						$((32 * MiB)) $((16 * MiB))
 			} | tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t6b "$OUT/$suite.tap" append || rc=1
@@ -100,11 +105,81 @@ run_suite() { # run_suite <topo-script> <suite>
 				| tee -a "$OUT/$suite.tap"
 			{
 				host_ok "tag-based release of grp1" \
-					dcd_release 0 0 0 grp1 tag-based true
-				echo "# release status for grp1: $(dcd_status 0 grp1 2>&1)"
+					dcd_release 0 0 0 "$GRP1_TAG" tag-based false
+				echo "# release status for grp1: $(dcd_status 0 "$GRP1_TAG" 2>&1)"
 			} | tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t6c "$OUT/$suite.tap" append || rc=1
+		fi
+		;;
+	t8)
+		guest_ssh "dmesg -C" >/dev/null 2>&1
+		guest_phase t8 "$OUT/$suite.tap" || rc=1
+		if [ $rc -eq 0 ]; then
+			echo "--- t8 phase B: add a two-extent tag group ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "add two-extent group (0+32M, tag grp1)" \
+					dcd_add_group 0 "$GRP1_TAG" \
+						0 $((16 * MiB)) \
+						$((32 * MiB)) $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8b "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase C: partial release (1 of 2 extents) ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "release only extent 0 of grp1" \
+					dcd_release_group 0 "$GRP1_TAG" 0 $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8c "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase D: whole group, but released untagged ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "release both extents with a null tag" \
+					dcd_release_group 0 "" \
+						0 $((16 * MiB)) \
+						$((32 * MiB)) $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8d "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase E: whole group, MORE chain, reverse order ---" \
+				| tee -a "$OUT/$suite.tap"
+			guest_ssh "dmesg -C" >/dev/null 2>&1
+			{
+				host_ok "release grp1 whole, extents named high DPA first" \
+					dcd_release_group 0 "$GRP1_TAG" \
+						$((32 * MiB)) $((16 * MiB)) \
+						0 $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8e "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase F: two separate single-extent tag groups ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "add grp1 extent at 0" \
+					dcd_add_group 0 "$GRP1_TAG" 0 $((16 * MiB))
+				host_ok "add grp2 extent at 32M" \
+					dcd_add_group 0 "$GRP2_TAG" $((32 * MiB)) $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8f "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase G: one chain naming both whole groups ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "release grp1+grp2 in one chain" \
+					dcd_release_group 0 "" \
+						0 $((16 * MiB)) \
+						$((32 * MiB)) $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8g "$OUT/$suite.tap" append || rc=1
 		fi
 		;;
 	*)
@@ -114,7 +189,7 @@ run_suite() { # run_suite <topo-script> <suite>
 		# the log first would erase them, so re-probe instead: unbind
 		# and rebind cxl_pci to replay enumeration into a clean log.
 		guest_ssh "dmesg -C; \
-			   b=\$(basename \$(readlink -f /sys/bus/cxl/devices/mem0/../..)); \
+			   b=\$(basename \$(readlink -f /sys/bus/cxl/devices/mem0/..)); \
 			   echo \$b > /sys/bus/pci/drivers/cxl_pci/unbind 2>/dev/null; \
 			   sleep 1; \
 			   echo \$b > /sys/bus/pci/drivers/cxl_pci/bind 2>/dev/null; \
@@ -137,10 +212,11 @@ declare -A TOPO=(
 	[t5]=t5-dcd-extents.sh
 	[t6]=t6-dcd-tags.sh
 	[t7]=t1-dcd-basic.sh
+	[t8]=t8-dcd-release-semantics.sh
 )
 # Enumeration first: the extent suites only mean something once the
 # partition they hang off is shown to enumerate correctly.
-ORDER="t1 t2 t3 t4 t5 t6 t7"
+ORDER="t1 t2 t3 t4 t5 t6 t8 t7"
 
 # No args: run everything. Otherwise run only the named suites, e.g.
 #   ./run-all.sh t2          # one suite

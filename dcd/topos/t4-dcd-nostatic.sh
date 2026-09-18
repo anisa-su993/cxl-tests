@@ -13,11 +13,10 @@
 # This is also the topology most likely to expose an ordering assumption
 # in cxl_dpa_setup() - part[0] is dynamic rather than ram.
 CXL_TESTS_DIR="$(readlink -f "$(dirname "$0")/../..")"
-source "$CXL_TESTS_DIR/topo-lib.sh"
-
 NUM_DC_REGIONS=${NUM_DC_REGIONS:-1}
 DC_SIZE=${DC_SIZE:-512M}
 
+source "$CXL_TESTS_DIR/topo-lib.sh"
 launch_qemu \
 	-object memory-backend-ram,id=dcmem0,size=$DC_SIZE \
 	-device pxb-cxl,bus_nr=12,bus=pcie.0,id=cxl.1 \

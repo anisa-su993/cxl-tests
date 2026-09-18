@@ -170,6 +170,34 @@ DCD_PATH=${DCD_PATH:-$DEV_PATH}
 DCD_BLOCK=${DCD_BLOCK:-$((2 * 1024 * 1024))}
 
 # dcd_add <region> <offset> <len> [tag]
+# dcd_add_group <region> <tag> <off1> <len1> [<off2> <len2> ...]
+#
+# Add several extents as ONE tag group. The driver treats a single
+# Add-DC command as one complete group (cxl/mem: Enforce tag-group
+# semantics), so issuing one dcd_add per extent with a shared tag makes
+# the second command a duplicate and it is correctly dropped with
+# "tag already committed". A real group must arrive in one command.
+dcd_add_group() {
+	local region=$1 tag=$2; shift 2
+	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$tag" "$@" <<'EOF'
+import json, socket, sys
+sock, path, region, tag, *pairs = sys.argv[1:]
+extents = [{"offset": int(pairs[i]), "len": int(pairs[i + 1])}
+           for i in range(0, len(pairs), 2)]
+args = {"path": path, "host-id": 0, "selection-policy": "prescriptive",
+        "region": int(region), "extents": extents}
+if tag:
+    args["tag"] = tag
+s = socket.socket(socket.AF_UNIX); s.connect(sock)
+f = s.makefile("rw"); f.readline()
+f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n"); f.flush(); f.readline()
+f.write(json.dumps({"execute": "cxl-add-dynamic-capacity",
+                    "arguments": args}) + "\n"); f.flush()
+line = f.readline().strip(); print(line)
+sys.exit(1 if '"error"' in line else 0)
+EOF
+}
+
 dcd_add() {
 	local region=$1 off=$2 len=$3 tag=${4:-}
 	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$off" "$len" "$tag" <<'EOF'
@@ -192,6 +220,33 @@ EOF
 
 # dcd_release <region> <offset> <len> [tag] [policy] [forced]
 # policy: prescriptive (default) | tag-based
+# dcd_release_group <region> <tag> <off1> <len1> [<off2> <len2> ...]
+#
+# Prescriptive release naming several extents in ONE command. QEMU emits one
+# DC event record per extent with CXL_DCD_EVENT_MORE set on all but the last
+# (cxl_create_dc_event_records_for_extents), so this is how a MORE-chained
+# release is produced. Pass an empty <tag> to release with a null tag.
+dcd_release_group() {
+	local region=$1 tag=$2; shift 2
+	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$tag" "$@" <<'EOF'
+import json, socket, sys
+sock, path, region, tag, *pairs = sys.argv[1:]
+extents = [{"offset": int(pairs[i]), "len": int(pairs[i + 1])}
+           for i in range(0, len(pairs), 2)]
+args = {"path": path, "host-id": 0, "removal-policy": "prescriptive",
+        "region": int(region), "forced-removal": False, "extents": extents}
+if tag:
+    args["tag"] = tag
+s = socket.socket(socket.AF_UNIX); s.connect(sock)
+f = s.makefile("rw"); f.readline()
+f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n"); f.flush(); f.readline()
+f.write(json.dumps({"execute": "cxl-release-dynamic-capacity",
+                    "arguments": args}) + "\n"); f.flush()
+line = f.readline().strip(); print(line)
+sys.exit(1 if '"error"' in line else 0)
+EOF
+}
+
 dcd_release() {
 	local region=$1 off=$2 len=$3 tag=${4:-} policy=${5:-prescriptive} forced=${6:-false}
 	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$off" "$len" "$tag" \

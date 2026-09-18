@@ -1,6 +1,6 @@
 #!/bin/bash
 # In-guest CXL Dynamic Capacity test driver. TAP-ish output on stdout.
-# Usage: run-tests.sh <suite>   (suite: t1..t6, or a phase: t5b, t6b)
+# Usage: run-tests.sh <suite>   (suite: t1..t8, or a phase: t5b, t6b, t8c)
 #
 # Host-side phases (extent add/release over QMP) are driven from
 # run-all.sh; this script provides the guest halves as separate suites so
@@ -74,6 +74,15 @@ get_dc_config_count() {
 mbox_trace_available() {
 	dmesg | grep -q "Sending command: 0x"
 }
+# cxl_dc_check() emits one "DC partition N start ..." line per partition it
+# validates. Linux validates only partition 0, however many the device
+# reports and however many reads that takes.
+dc_partitions_checked() {
+	dmesg | grep -c "DC partition [0-9] start"
+}
+dc_trace_available() {
+	dmesg | grep -q "Adding dynamic ram partition"
+}
 
 ep_decoder_for_mem() { # memN -> endpoint decoderX.Y name
 	local mem=$1 ep
@@ -98,8 +107,8 @@ root_decoder() { # first root decoder that can create a ram region
 create_dc_region() { # create_dc_region <memN> -> regionN
 	local mem=$1 rd region R dec sz
 	rd=$(root_decoder) || return 1
-	region=$(cat $CXL/$rd/create_ram_region) || return 1
-	echo "$region" > $CXL/$rd/create_ram_region || return 1
+	region=$(cat $CXL/$rd/create_dynamic_ram_1_region) || return 1
+	echo "$region" > $CXL/$rd/create_dynamic_ram_1_region || return 1
 	R=$CXL/$region
 	dec=$(ep_decoder_for_mem "$mem")
 	[ -n "$dec" ] || return 1
@@ -113,7 +122,15 @@ create_dc_region() { # create_dc_region <memN> -> regionN
 	echo "$dec" > $R/target0 || return 1
 	echo "$region"
 }
-commit_region()  { echo 1 > $CXL/$1/commit; }
+commit_region()  {
+	echo 1 > $CXL/$1/commit || return 1
+	# Committing sets CXL_CONFIG_COMMIT but does not attach the region
+	# driver, so cxl_region_probe() never runs and no dax_region appears.
+	# Bind explicitly. Not DC-specific: plain ram regions behave the same.
+	[ -e $CXL/$1/driver ] || \
+		echo "$1" > /sys/bus/cxl/drivers/cxl_region/bind 2>/dev/null
+	return 0
+}
 destroy_region() {
 	echo 0 > $CXL/$1/commit 2>/dev/null
 	echo "$1" > $CXL/"$(root_decoder)"/delete_region 2>/dev/null
@@ -142,16 +159,19 @@ t1|t2|t3|t4)
 	expect_eq "DCD enumerated: dynamic_ram_1 partition present" \
 		"$([ -d $CXL/$mem/dynamic_ram_1 ] && echo yes)" yes
 
-	# The single-read regression. Before "validate only the DC partition
-	# Linux configures" the driver looped until it had read every
-	# partition the device advertised; it now issues exactly one command
-	# with Partition Count 1.
-	if mbox_trace_available; then
-		expect_eq "Get DC Configuration issued exactly once" \
-			"$(get_dc_config_count)" 1
+	# The validation regression. Before "validate only the DC partition
+	# Linux configures" every partition the device advertised was checked,
+	# so a defect in one Linux never maps cost the device its dynamic
+	# capacity. All partitions are still read to complete the enumeration;
+	# only partition 0 is validated. The number of Get DC Configuration
+	# commands that read takes is a function of the mailbox payload, not
+	# of this behaviour, so it is deliberately not asserted here.
+	if dc_trace_available; then
+		expect_eq "only partition 0 is validated" \
+			"$(dc_partitions_checked)" 1
 	else
-		skip "Get DC Configuration issued exactly once" \
-		     "no mailbox trace (needs CONFIG_DYNAMIC_DEBUG + cxl_pci.dyndbg=+fplm)"
+		skip "only partition 0 is validated" \
+		     "no DC dyndbg lines (needs CONFIG_DYNAMIC_DEBUG + cxl_core.dyndbg=+fplm)"
 	fi
 
 	dcsz=$(part_size "$mem" dynamic_ram_1)
@@ -249,7 +269,11 @@ t5b)	# Phase B: the host has added two extents. Assert they surfaced.
 	for e in $(extent_dirs "$dr"); do
 		check "extent $(basename $e) exposes offset" test -e "$e/offset"
 		check "extent $(basename $e) exposes length" test -e "$e/length"
-		check "extent $(basename $e) exposes uuid" test -e "$e/uuid"
+		# Untagged extents deliberately expose no uuid: dc_extent_visible()
+		# hides the attribute when the group uuid is null. t6 covers the
+		# tagged case, where the attribute must be present.
+		check "extent $(basename $e) hides uuid when untagged" \
+			test ! -e "$e/uuid"
 		expect_ne "extent $(basename $e) length is non-zero" \
 			"$(num "$(cat $e/length 2>/dev/null)")" 0
 	done
@@ -299,14 +323,78 @@ t6b)	# Phase B: host added a two-extent group under one tag.
 	uuids=$(for e in $(extent_dirs "$dr"); do cat $e/uuid 2>/dev/null; done |
 		sort -u | wc -l)
 	expect_eq "extents in one tag group share a uuid" "$uuids" 1
+	# Match the driver's actual tag-group rejections, not the word "tag":
+	# healthy dyndbg output says "tag" constantly ("Alloc new tag group",
+	# "Notify: type 0 tag ..."), so a bare grep can never pass.
 	check "no tag-group error logged" \
-		bash -c '! dmesg | grep -qi "tag"' || true
+		bash -c '! dmesg | grep -qE "dropping group|tag already committed"' || true
 	;;
 
 t6c)	# Phase C: host released the group by tag.
 	dr=$(cat $STATE.daxregion 2>/dev/null)
 	expect_eq "tag-based release removed the whole group" \
 		"$(extents_in "$dr")" 0
+	;;
+
+# ---------------------------------------------------------------------
+# t8: release is all-or-nothing over whole tag groups.
+t8)	# Phase A: committed DC region, same shape as t5/t6.
+	region=$(create_dc_region "$mem") || true
+	[ -n "$region" ] || { echo "Bail out! DC region creation failed"; exit 1; }
+	check "DC region commits" commit_region "$region"
+	dr=$(dax_region_for "$region")
+	expect_ne "dax_region created" "$dr" ""
+	echo "$region" > $STATE.region
+	echo "$dr" > $STATE.daxregion
+	;;
+
+t8b)	# Phase B: host added a two-extent group under one tag.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "two-extent group surfaced" "$(extents_in "$dr")" 2
+	uuids=$(for e in $(extent_dirs "$dr"); do cat $e/uuid 2>/dev/null; done |
+		sort -u | wc -l)
+	expect_eq "both extents share one tag" "$uuids" 1
+	;;
+
+t8c)	# Phase C: host released only extent 0 of the two-extent group.
+	# Partial release is refused: a release must name a whole group, so
+	# nothing may be torn down and the device must not be acked.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "partial release tore nothing down" "$(extents_in "$dr")" 2
+	check "partial release refused in log" \
+		bash -c 'dmesg | grep -q "only in part"'
+	;;
+
+t8d)	# Phase D: host released both extents but with a null tag, so no
+	# group resolves. This is the shape seen on hardware that drops the
+	# per-extent tag on release. Same hold-for-retry outcome.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "untagged release tore nothing down" "$(extents_in "$dr")" 2
+	check "unmatched release refused in log" \
+		bash -c 'dmesg | grep -q "matches no tag group"'
+	;;
+
+t8e)	# Phase E: host released both extents, correctly tagged, in one
+	# MORE-chained command with the extents named in reverse DPA order.
+	# The chain is matched as a set, so order must not matter.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "whole-group chain released every extent" "$(extents_in "$dr")" 0
+	check "dax_region survives the release" test -d "$CXL/$dr"
+	check "no refusal logged for the valid chain" \
+		bash -c '! dmesg | grep -qE "only in part|matches no tag group"'
+	;;
+
+t8f)	# Phase F: host added two separate one-extent tag groups.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "two tag groups surfaced" "$(extents_in "$dr")" 2
+	uuids=$(for e in $(extent_dirs "$dr"); do cat $e/uuid 2>/dev/null; done |
+		sort -u | wc -l)
+	expect_eq "the two extents carry different tags" "$uuids" 2
+	;;
+
+t8g)	# Phase G: one chain naming both whole groups must be accepted.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "chain spanning two groups released both" "$(extents_in "$dr")" 0
 	;;
 
 # ---------------------------------------------------------------------

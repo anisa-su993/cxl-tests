@@ -141,7 +141,7 @@ Boots each topology in turn (one QEMU at a time, ssh forwarded on
     ./dcd/run-all.sh t1 t2       # a subset, in the given order
     ./events/run-all.sh retry-required   # same shape
 
-Valid names: `t1 t2 t3 t4 t5 t6 t7` for `dcd/`; `sticky-status`,
+Valid names: `t1 t2 t3 t4 t5 t6 t7 t8` for `dcd/`; `sticky-status`,
 `retry-required`, `bad-record-count`, `endless-records` and `irq-storm`
 for `events/`.
 Wall-clock is dominated by one guest boot per suite.
@@ -262,6 +262,21 @@ not the individual extent, is the unit the driver tracks. The host then
 releases the whole group with a tag-based release and queries
 `cxl-release-dynamic-capacity-status`; the guest asserts the group is
 gone.
+
+### t8 — release is all-or-nothing over tag groups (~14 checks, 7 phases)
+
+Same topology as t5. The host adds a two-extent group under one tag and
+then tries to take it apart the wrong ways: releasing one extent of the
+two, releasing both with a null tag, and releasing the whole group in one
+MORE-chained command with the extents named high DPA first. The guest
+asserts the partial and untagged releases tear nothing down and are
+refused in the log, and that the whole-group release succeeds regardless
+of order. Two single-extent groups are then added under different tags
+and released by one chain naming both.
+
+Needs the release semantics from the full DCD series ("Enforce tag-group
+semantics" and the staged release chain); against the prep series alone
+it fails from phase C onward by design.
 
 ### t7 — malformed Get DC Configuration payloads (12 skips)
 

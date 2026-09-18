@@ -11,11 +11,10 @@
 # partition 0 must begin at 0x80000000 (end of ram), and the driver must
 # not go looking for a pmem partition that does not exist.
 CXL_TESTS_DIR="$(readlink -f "$(dirname "$0")/../..")"
-source "$CXL_TESTS_DIR/topo-lib.sh"
-
 NUM_DC_REGIONS=${NUM_DC_REGIONS:-1}
 DC_SIZE=${DC_SIZE:-512M}
 
+source "$CXL_TESTS_DIR/topo-lib.sh"
 launch_qemu \
 	-object memory-backend-ram,id=vmem0,size=$VMEM_SIZE \
 	-object memory-backend-ram,id=dcmem0,size=$DC_SIZE \
