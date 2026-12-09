@@ -167,7 +167,22 @@ EOF
 # QEMU branch hardcodes a 2M DC block size (cxl_create_dc_regions()).
 DEV_PATH=${DEV_PATH:-/machine/peripheral/mem0}
 DCD_PATH=${DCD_PATH:-$DEV_PATH}
+# An untagged extent carries the null uuid.  Send it explicitly: the QEMU
+# DCD branch as fetched parses the optional tag without a NULL check and
+# dies on an omitted one (qmp_cxl_process_dynamic_capacity_prescriptive).
+# With the patched QEMU a release whose tag is *omitted* puts each
+# extent's own tag in its record, as a real device does; pass the word
+# "none" as the tag to ask for that.  An explicit null uuid is sent as is.
+NULL_TAG=00000000-0000-0000-0000-000000000000
+# Every helper targets $DCD_PATH unless DCD_DEV names another device.  Use
+# on_dev so the override also works through host_ok, which execs "$@":
+#   on_dev /machine/peripheral/mem1 dcd_add 0 0 $((16 * MiB)) "$TAG"
 DCD_BLOCK=${DCD_BLOCK:-$((2 * 1024 * 1024))}
+
+on_dev() { # on_dev <qom path> <helper> <args...>
+	local DCD_DEV=$1; shift
+	"$@"
+}
 
 # dcd_add <region> <offset> <len> [tag]
 # dcd_add_group <region> <tag> <off1> <len1> [<off2> <len2> ...]
@@ -178,8 +193,8 @@ DCD_BLOCK=${DCD_BLOCK:-$((2 * 1024 * 1024))}
 # the second command a duplicate and it is correctly dropped with
 # "tag already committed". A real group must arrive in one command.
 dcd_add_group() {
-	local region=$1 tag=$2; shift 2
-	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$tag" "$@" <<'EOF'
+	local region=$1 tag=${2:-$NULL_TAG}; shift 2
+	python3 - "$QMPSOCK" "${DCD_DEV:-$DCD_PATH}" "$region" "$tag" "$@" <<'EOF'
 import json, socket, sys
 sock, path, region, tag, *pairs = sys.argv[1:]
 extents = [{"offset": int(pairs[i]), "len": int(pairs[i + 1])}
@@ -199,8 +214,8 @@ EOF
 }
 
 dcd_add() {
-	local region=$1 off=$2 len=$3 tag=${4:-}
-	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$off" "$len" "$tag" <<'EOF'
+	local region=$1 off=$2 len=$3 tag=${4:-$NULL_TAG}
+	python3 - "$QMPSOCK" "${DCD_DEV:-$DCD_PATH}" "$region" "$off" "$len" "$tag" <<'EOF'
 import json, socket, sys
 sock, path, region, off, ln, tag = sys.argv[1:7]
 args = {"path": path, "host-id": 0, "selection-policy": "prescriptive",
@@ -227,8 +242,9 @@ EOF
 # (cxl_create_dc_event_records_for_extents), so this is how a MORE-chained
 # release is produced. Pass an empty <tag> to release with a null tag.
 dcd_release_group() {
-	local region=$1 tag=$2; shift 2
-	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$tag" "$@" <<'EOF'
+	local region=$1 tag=${2:-$NULL_TAG}; shift 2
+	[ "$tag" = none ] && tag=
+	python3 - "$QMPSOCK" "${DCD_DEV:-$DCD_PATH}" "$region" "$tag" "$@" <<'EOF'
 import json, socket, sys
 sock, path, region, tag, *pairs = sys.argv[1:]
 extents = [{"offset": int(pairs[i]), "len": int(pairs[i + 1])}
@@ -248,8 +264,9 @@ EOF
 }
 
 dcd_release() {
-	local region=$1 off=$2 len=$3 tag=${4:-} policy=${5:-prescriptive} forced=${6:-false}
-	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$off" "$len" "$tag" \
+	local region=$1 off=$2 len=$3 tag=${4:-$NULL_TAG} policy=${5:-prescriptive} forced=${6:-false}
+	[ "$tag" = none ] && tag=
+	python3 - "$QMPSOCK" "${DCD_DEV:-$DCD_PATH}" "$region" "$off" "$len" "$tag" \
 		 "$policy" "$forced" <<'EOF'
 import json, socket, sys
 sock, path, region, off, ln, tag, policy, forced = sys.argv[1:9]
@@ -273,7 +290,7 @@ EOF
 # dcd_status <region> <tag>  -> prints the ExtentStatus "status" string
 dcd_status() {
 	local region=$1 tag=$2
-	python3 - "$QMPSOCK" "$DCD_PATH" "$region" "$tag" <<'EOF'
+	python3 - "$QMPSOCK" "${DCD_DEV:-$DCD_PATH}" "$region" "$tag" <<'EOF'
 import json, socket, sys
 sock, path, region, tag = sys.argv[1:5]
 s = socket.socket(socket.AF_UNIX); s.connect(sock)

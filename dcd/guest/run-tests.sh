@@ -1,6 +1,6 @@
 #!/bin/bash
 # In-guest CXL Dynamic Capacity test driver. TAP-ish output on stdout.
-# Usage: run-tests.sh <suite> [case]   (suite: t1..t8, or a phase: t5b, t6b,
+# Usage: run-tests.sh <suite> [case]   (suite: t1..t9, or a phase: t5b, t6b,
 #        t8c; t7 takes the malformed-reply case name as its second argument)
 #
 # Host-side phases (extent add/release over QMP) are driven from
@@ -102,33 +102,82 @@ ep_decoder_for_mem() { # memN -> endpoint decoderX.Y name
 		fi
 	done
 }
+# First endpoint decoder of memN with no DPA allocated: the next region
+# over the same memdev takes the next decoder (t9 puts two regions on one
+# DC partition).
+free_ep_decoder_for_mem() { # memN -> endpoint decoderX.Y name
+	local mem=$1 ep d
+	for ep in $CXL/endpoint*; do
+		[ -d "$ep" ] || continue
+		[ "$(basename "$(readlink -f $ep/uport)")" = "$mem" ] || continue
+		for d in $(ls -d $ep/decoder*.* 2>/dev/null | sort -t. -k2 -n); do
+			[ "$(num "$(cat $d/dpa_size 2>/dev/null)")" -eq 0 ] || continue
+			basename "$d"
+			return
+		done
+	done
+}
 root_decoder() { # first root decoder that can create a ram region
 	local d
 	for d in $CXL/decoder0.*; do
 		[ -e "$d/create_ram_region" ] && { basename "$d"; return; }
 	done
 }
+root_decoders() { # every root decoder that can create a ram region
+	local d
+	for d in $CXL/decoder0.*; do
+		[ -e "$d/create_ram_region" ] && basename "$d"
+	done
+}
+memdev_by_serial() { # memdev_by_serial <0xN> -> memN (QEMU sn=)
+	local m
+	for m in $CXL/mem*; do
+		[ "$(num "$(cat $m/serial 2>/dev/null)")" -eq "$(num "$1")" ] && \
+			{ basename "$m"; return; }
+	done
+	return 1
+}
+region_root_decoder() { # regionN -> the root decoder it was created on
+	basename "$(readlink -f $CXL/$1/..)"
+}
 
 # --- DC region provisioning ------------------------------------------
-# A DC-backed region is created against the dynamic_ram_1 partition; the
-# endpoint decoder must be switched to that mode before dpa_size is set.
-create_dc_region() { # create_dc_region <memN> -> regionN
-	local mem=$1 rd region R dec sz
-	rd=$(root_decoder) || return 1
-	region=$(cat $CXL/$rd/create_dynamic_ram_1_region) || return 1
-	echo "$region" > $CXL/$rd/create_dynamic_ram_1_region || return 1
+# A DC-backed region is created against the dynamic_ram_1 partition with
+# the root decoder's create_dynamic_ram_region (the shareable / read-only
+# variants select the other partition kinds); the endpoint decoder is
+# switched to the matching 'dynamic_ram' mode before dpa_size is set.
+# With a size, the region takes that much of the partition on the next
+# free endpoint decoder, so two regions can share one partition.
+# One region per root decoder attempt: with several fixed memory windows
+# each root decoder reaches one host bridge, and the target0 write refuses
+# an endpoint decoder that is not below it, so try them in turn.
+__create_dc_region_on() { # __create_dc_region_on <decoder0.N> <memN> <size>
+	local rd=$1 mem=$2 sz=$3 region R dec
+	region=$(cat $CXL/$rd/create_dynamic_ram_region) || return 1
+	echo "$region" > $CXL/$rd/create_dynamic_ram_region || return 1
 	R=$CXL/$region
-	dec=$(ep_decoder_for_mem "$mem")
-	[ -n "$dec" ] || return 1
-	sz=$(part_size "$mem" dynamic_ram_1)
-	[ "$sz" -gt 0 ] || return 1
-	echo dynamic_ram_1 > $CXL/$dec/mode || return 1
-	echo 256 > $R/interleave_granularity || return 1
-	echo 1 > $R/interleave_ways || return 1
-	echo "$sz" > $CXL/$dec/dpa_size || return 1
-	echo "$sz" > $R/size || return 1
-	echo "$dec" > $R/target0 || return 1
+	dec=$(free_ep_decoder_for_mem "$mem")
+	if [ -z "$dec" ] || ! echo dynamic_ram > $CXL/$dec/mode 2>/dev/null ||
+	   ! echo 256 > $R/interleave_granularity 2>/dev/null ||
+	   ! echo 1 > $R/interleave_ways 2>/dev/null ||
+	   ! echo "$sz" > $CXL/$dec/dpa_size 2>/dev/null ||
+	   ! echo "$sz" > $R/size 2>/dev/null ||
+	   ! echo "$dec" > $R/target0 2>/dev/null; then
+		echo 0 > $CXL/$dec/dpa_size 2>/dev/null
+		echo "$region" > $CXL/$rd/delete_region 2>/dev/null
+		return 1
+	fi
 	echo "$region"
+}
+create_dc_region() { # create_dc_region <memN> [size] -> regionN
+	local mem=$1 sz=${2:-} rd region
+	[ -n "$sz" ] || sz=$(part_size "$mem" dynamic_ram_1)
+	[ "$sz" -gt 0 ] || return 1
+	for rd in $(root_decoders); do
+		region=$(__create_dc_region_on "$rd" "$mem" "$sz") && \
+			{ echo "$region"; return 0; }
+	done
+	return 1
 }
 commit_region()  {
 	echo 1 > $CXL/$1/commit || return 1
@@ -141,16 +190,32 @@ commit_region()  {
 }
 destroy_region() {
 	echo 0 > $CXL/$1/commit 2>/dev/null
-	echo "$1" > $CXL/"$(root_decoder)"/delete_region 2>/dev/null
+	echo "$1" > $CXL/"$(region_root_decoder "$1")"/delete_region 2>/dev/null
 }
 
 dax_region_for() { # regionN -> dax_regionN
 	basename "$(ls -d $CXL/$1/dax_region* 2>/dev/null | head -1)"
 }
-extents_in() { # dax_regionN -> count of extentX.Y children
-	ls -d $CXL/$1/extent*.* 2>/dev/null | wc -l
+# An untagged extent is a direct extentX.Y child of the dax_region; a
+# tagged one sits under its tag_groupX.Y, which carries the group's uuid
+# and size.  Count and list both kinds.
+extent_dirs() {
+	ls -d $CXL/$1/extent*.* $CXL/$1/tag_group*.*/extent*.* 2>/dev/null
 }
-extent_dirs() { ls -d $CXL/$1/extent*.* 2>/dev/null; }
+extents_in() { # dax_regionN -> count of extents, tagged or not
+	extent_dirs "$1" | wc -l
+}
+tag_group_dirs() { ls -d $CXL/$1/tag_group*.* 2>/dev/null; }
+tag_groups_in() { # dax_regionN -> count of tag groups
+	tag_group_dirs "$1" | wc -l
+}
+group_uuids() { # dax_regionN -> one uuid per tag group
+	local g
+	for g in $(tag_group_dirs "$1"); do cat $g/uuid 2>/dev/null; done
+}
+dax_region_driver() { # dax_regionN -> bound driver name, or ""
+	basename "$(readlink -f $CXL/$1/driver 2>/dev/null)" 2>/dev/null
+}
 
 # =====================================================================
 echo "# DCD guest tests, suite $SUITE, kernel $(uname -r)"
@@ -274,14 +339,15 @@ t5b)	# Phase B: the host has added two extents. Assert they surfaced.
 	[ -n "$dr" ] || { echo "Bail out! no dax_region recorded"; exit 1; }
 	expect_eq "two extents surfaced after add" "$(extents_in "$dr")" 2
 
+	# Untagged extents are direct children of the dax_region: no
+	# tag_group wraps them and nothing carries a uuid.  t6 covers the
+	# tagged case, where the tag_group must be present.
+	expect_eq "untagged extents form no tag group" "$(tag_groups_in "$dr")" 0
 	for e in $(extent_dirs "$dr"); do
 		check "extent $(basename $e) exposes offset" test -e "$e/offset"
 		check "extent $(basename $e) exposes length" test -e "$e/length"
-		# Untagged extents deliberately expose no uuid: dc_extent_visible()
-		# hides the attribute when the group uuid is null. t6 covers the
-		# tagged case, where the attribute must be present.
-		check "extent $(basename $e) hides uuid when untagged" \
-			test ! -e "$e/uuid"
+		check "extent $(basename $e) sits directly under the dax_region" \
+			test "$(dirname "$e")" = "$CXL/$dr"
 		expect_ne "extent $(basename $e) length is non-zero" \
 			"$(num "$(cat $e/length 2>/dev/null)")" 0
 	done
@@ -326,11 +392,22 @@ t6b)	# Phase B: host added a two-extent group under one tag.
 	dr=$(cat $STATE.daxregion 2>/dev/null)
 	expect_eq "tagged group surfaced both extents" "$(extents_in "$dr")" 2
 
-	# Every extent in a tag group shares one uuid: the group is the unit
-	# the driver tracks, not the individual extent.
-	uuids=$(for e in $(extent_dirs "$dr"); do cat $e/uuid 2>/dev/null; done |
-		sort -u | wc -l)
-	expect_eq "extents in one tag group share a uuid" "$uuids" 1
+	# A tag group is the unit the driver tracks: one tag_groupX.Y device
+	# carrying the uuid, with both extentX.Y devices under it.
+	expect_eq "both extents sit under one tag_group" "$(tag_groups_in "$dr")" 1
+	expect_eq "tag_group exposes the tag as uuid" \
+		"$(group_uuids "$dr" | grep -cE '^[0-9a-f-]{36}$')" 1
+	for e in $(extent_dirs "$dr"); do
+		check "extent $(basename $e) is a tag_group child" \
+			test "$(basename "$(dirname "$e")")" != "$dr"
+	done
+	g=$(tag_group_dirs "$dr" | head -1)
+	total=0
+	for e in $(extent_dirs "$dr"); do
+		total=$((total + $(num "$(cat $e/length)")))
+	done
+	expect_eq "tag_group size is the sum of its extents" \
+		"$(num "$(cat $g/size 2>/dev/null)")" "$total"
 	# Match the driver's actual tag-group rejections, not the word "tag":
 	# healthy dyndbg output says "tag" constantly ("Alloc new tag group",
 	# "Notify: type 0 tag ..."), so a bare grep can never pass.
@@ -359,50 +436,109 @@ t8)	# Phase A: committed DC region, same shape as t5/t6.
 t8b)	# Phase B: host added a two-extent group under one tag.
 	dr=$(cat $STATE.daxregion 2>/dev/null)
 	expect_eq "two-extent group surfaced" "$(extents_in "$dr")" 2
-	uuids=$(for e in $(extent_dirs "$dr"); do cat $e/uuid 2>/dev/null; done |
-		sort -u | wc -l)
-	expect_eq "both extents share one tag" "$uuids" 1
+	expect_eq "both extents share one tag_group" "$(tag_groups_in "$dr")" 1
 	;;
 
-t8c)	# Phase C: host released only extent 0 of the two-extent group.
-	# Partial release is refused: a release must name a whole group, so
-	# nothing may be torn down and the device must not be acked.
-	dr=$(cat $STATE.daxregion 2>/dev/null)
-	expect_eq "partial release tore nothing down" "$(extents_in "$dr")" 2
-	check "partial release refused in log" \
-		bash -c 'dmesg | grep -q "only in part"'
-	;;
-
-t8d)	# Phase D: host released both extents but with a null tag, so no
-	# group resolves. This is the shape seen on hardware that drops the
-	# per-extent tag on release. Same hold-for-retry outcome.
+t8c)	# Phase C: host released both extents but with a null tag, so no
+	# owned extent is named: the range matches but the tag does not.
+	# This is the shape seen on hardware that drops the per-extent tag on
+	# release. Nothing may be torn down and the device must not be acked;
+	# the record is held for the device to retry.
 	dr=$(cat $STATE.daxregion 2>/dev/null)
 	expect_eq "untagged release tore nothing down" "$(extents_in "$dr")" 2
-	check "unmatched release refused in log" \
-		bash -c 'dmesg | grep -q "matches no tag group"'
+	check "unmatched release held for retry in log" \
+		bash -c 'dmesg | grep -q "names no owned extent; holding for retry"'
 	;;
 
-t8e)	# Phase E: host released both extents, correctly tagged, in one
-	# MORE-chained command with the extents named in reverse DPA order.
-	# The chain is matched as a set, so order must not matter.
+t8d)	# Phase D: host released only extent 0 of the two-extent group,
+	# correctly tagged.  A tag group is one allocation: naming any extent
+	# of it releases the whole group, and the member the device did not
+	# name goes back as an unsolicited release (CXL r4.0 9.13.3), which
+	# the device must accept.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "naming one extent released the whole group" \
+		"$(extents_in "$dr")" 0
+	expect_eq "tag_group gone with its extents" "$(tag_groups_in "$dr")" 0
+	check "dax_region survives the release" test -d "$CXL/$dr"
+	check "no refusal logged for the valid release" \
+		bash -c '! dmesg | grep -q "names no owned extent"'
+	;;
+
+t8e)	# Phase E: host re-added the group, then released both extents,
+	# correctly tagged, in one MORE-chained command with the extents
+	# named in reverse DPA order. The chain is matched as a set, so order
+	# must not matter.
 	dr=$(cat $STATE.daxregion 2>/dev/null)
 	expect_eq "whole-group chain released every extent" "$(extents_in "$dr")" 0
 	check "dax_region survives the release" test -d "$CXL/$dr"
 	check "no refusal logged for the valid chain" \
-		bash -c '! dmesg | grep -qE "only in part|matches no tag group"'
+		bash -c '! dmesg | grep -q "names no owned extent"'
 	;;
 
 t8f)	# Phase F: host added two separate one-extent tag groups.
 	dr=$(cat $STATE.daxregion 2>/dev/null)
 	expect_eq "two tag groups surfaced" "$(extents_in "$dr")" 2
-	uuids=$(for e in $(extent_dirs "$dr"); do cat $e/uuid 2>/dev/null; done |
-		sort -u | wc -l)
-	expect_eq "the two extents carry different tags" "$uuids" 2
+	expect_eq "one tag_group per tag" "$(tag_groups_in "$dr")" 2
+	expect_eq "the two groups carry different tags" \
+		"$(group_uuids "$dr" | sort -u | wc -l)" 2
 	;;
 
 t8g)	# Phase G: one chain naming both whole groups must be accepted.
 	dr=$(cat $STATE.daxregion 2>/dev/null)
 	expect_eq "chain spanning two groups released both" "$(extents_in "$dr")" 0
+	expect_eq "no tag_group remains" "$(tag_groups_in "$dr")" 0
+	;;
+
+# ---------------------------------------------------------------------
+# t9: two regions over one DC partition (one endpoint decoder each).  A
+# tag group is confined to one region and a tag is unique across the
+# host, so a chain whose extents land in both regions is dropped whole and
+# a tag already online in one region is refused in the other.
+t9)	# Phase A: one committed DC region on each of two memdevs.  QEMU's
+	# root ports and host bridges expose a single HDM decoder, so two
+	# regions of one memdev cannot both be routed (the kernel reports
+	# "next decoder to commit ... is already reserved"); a group spanning
+	# two regions of one device is covered by the cxl_test ndctl suite.
+	# Here the point is host-wide tag uniqueness across two devices.
+	ma=$(memdev_by_serial 0x1); mb=$(memdev_by_serial 0x2)
+	[ -n "$ma" ] && [ -n "$mb" ] || { echo "Bail out! need two memdevs (sn 1, 2)"; exit 1; }
+	ra=$(create_dc_region "$ma") || true
+	[ -n "$ra" ] || { echo "Bail out! region A creation failed"; exit 1; }
+	check "region A commits" commit_region "$ra"
+	rb=$(create_dc_region "$mb") || true
+	[ -n "$rb" ] || { echo "Bail out! region B creation failed"; exit 1; }
+	check "region B commits" commit_region "$rb"
+	dra=$(dax_region_for "$ra"); drb=$(dax_region_for "$rb")
+	expect_ne "dax_region created for region A" "$dra" ""
+	expect_ne "dax_region created for region B" "$drb" ""
+	expect_ne "the two regions have distinct dax_regions" "$dra" "$drb"
+	expect_eq "region A starts with no extents" "$(extents_in "$dra")" 0
+	expect_eq "region B starts with no extents" "$(extents_in "$drb")" 0
+	echo "$dra" > $STATE.daxregion_a
+	echo "$drb" > $STATE.daxregion_b
+	;;
+
+t9c)	# Phase C: host added grp1 to region A, then offered grp1 to B.
+	dra=$(cat $STATE.daxregion_a); drb=$(cat $STATE.daxregion_b)
+	expect_eq "grp1 surfaced in region A" "$(extents_in "$dra")" 1
+	expect_eq "grp1 is one tag_group in A" "$(tag_groups_in "$dra")" 1
+	expect_eq "grp1 refused in region B" "$(extents_in "$drb")" 0
+	check "cross-region tag refusal logged" \
+		bash -c 'dmesg | grep -q "already online on this host; refusing the group"'
+	;;
+
+t9d)	# Phase D: host added grp2 to region B.
+	dra=$(cat $STATE.daxregion_a); drb=$(cat $STATE.daxregion_b)
+	expect_eq "region A still holds grp1" "$(extents_in "$dra")" 1
+	expect_eq "grp2 surfaced in region B" "$(extents_in "$drb")" 1
+	expect_eq "the regions carry different tags" \
+		"$( (group_uuids "$dra"; group_uuids "$drb") | sort -u | wc -l)" 2
+	;;
+
+t9e)	# Phase E: host released grp1 by tag.
+	dra=$(cat $STATE.daxregion_a); drb=$(cat $STATE.daxregion_b)
+	expect_eq "tag-based release emptied region A" "$(extents_in "$dra")" 0
+	expect_eq "region B untouched by A's release" "$(extents_in "$drb")" 1
 	;;
 
 # ---------------------------------------------------------------------

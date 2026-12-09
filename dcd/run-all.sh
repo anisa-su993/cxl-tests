@@ -4,9 +4,9 @@
 # pass.
 #
 # Enumeration suites (t1-t4, t7) are one guest call. The extent suites
-# (t5, t6) interleave: the guest sets up a committed DC region, the host
-# drives extents over QMP, and the guest is re-entered to assert what
-# surfaced.
+# (t5, t6, t8, t9) interleave: the guest sets up a committed DC
+# region, the host drives extents over QMP, and the guest is re-entered to
+# assert what surfaced.
 SUITE_DIR="$(dirname "$(readlink -f "$0")")"
 CXL_TESTS_DIR="$(dirname "$SUITE_DIR")"
 source "$CXL_TESTS_DIR/topo-lib.sh"
@@ -177,16 +177,7 @@ run_suite() { # run_suite <topo-script> <suite>
 			sleep 3
 			guest_phase t8b "$OUT/$suite.tap" append || rc=1
 
-			echo "--- t8 phase C: partial release (1 of 2 extents) ---" \
-				| tee -a "$OUT/$suite.tap"
-			{
-				host_ok "release only extent 0 of grp1" \
-					dcd_release_group 0 "$GRP1_TAG" 0 $((16 * MiB))
-			} | tee -a "$OUT/$suite.tap"
-			sleep 3
-			guest_phase t8c "$OUT/$suite.tap" append || rc=1
-
-			echo "--- t8 phase D: whole group, but released untagged ---" \
+			echo "--- t8 phase C: whole group, but released untagged ---" \
 				| tee -a "$OUT/$suite.tap"
 			{
 				host_ok "release both extents with a null tag" \
@@ -195,10 +186,27 @@ run_suite() { # run_suite <topo-script> <suite>
 						$((32 * MiB)) $((16 * MiB))
 			} | tee -a "$OUT/$suite.tap"
 			sleep 3
+			guest_phase t8c "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase D: one extent named, whole group released ---" \
+				| tee -a "$OUT/$suite.tap"
+			guest_ssh "dmesg -C" >/dev/null 2>&1
+			{
+				host_ok "release only extent 0 of grp1" \
+					dcd_release_group 0 "$GRP1_TAG" 0 $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
 			guest_phase t8d "$OUT/$suite.tap" append || rc=1
 
-			echo "--- t8 phase E: whole group, MORE chain, reverse order ---" \
+			echo "--- t8 phase E: re-add, then whole group, MORE chain, reverse order ---" \
 				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "re-add two-extent group (0+32M, tag grp1)" \
+					dcd_add_group 0 "$GRP1_TAG" \
+						0 $((16 * MiB)) \
+						$((32 * MiB)) $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
 			guest_ssh "dmesg -C" >/dev/null 2>&1
 			{
 				host_ok "release grp1 whole, extents named high DPA first" \
@@ -224,12 +232,49 @@ run_suite() { # run_suite <topo-script> <suite>
 				| tee -a "$OUT/$suite.tap"
 			{
 				host_ok "release grp1+grp2 in one chain" \
-					dcd_release_group 0 "" \
+					dcd_release_group 0 none \
 						0 $((16 * MiB)) \
 						$((32 * MiB)) $((16 * MiB))
 			} | tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t8g "$OUT/$suite.tap" append || rc=1
+		fi
+		;;
+	t9)
+		# One DC region per memdev (QEMU sn=0x1 is mem0, sn=0x2 is mem1).
+		MEM1=/machine/peripheral/mem1
+		guest_ssh "dmesg -C" >/dev/null 2>&1
+		guest_phase t9 "$OUT/$suite.tap" || rc=1
+		if [ $rc -eq 0 ]; then
+			echo "--- t9 phase C: grp1 to region A, then grp1 offered to B ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "add grp1 extent in region A (mem0)" \
+					dcd_add 0 0 $((16 * MiB)) "$GRP1_TAG"
+				sleep 3
+				host_ok "offer grp1 again, in region B (mem1)" \
+					on_dev $MEM1 dcd_add 0 0 $((16 * MiB)) "$GRP1_TAG"
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t9c "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t9 phase D: grp2 to region B ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "add grp2 extent in region B (mem1)" \
+					on_dev $MEM1 dcd_add 0 $((32 * MiB)) $((16 * MiB)) "$GRP2_TAG"
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t9d "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t9 phase E: release grp1 by tag ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "tag-based release of grp1 (mem0)" \
+					dcd_release 0 0 0 "$GRP1_TAG" tag-based false
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t9e "$OUT/$suite.tap" append || rc=1
 		fi
 		;;
 	*)
@@ -263,10 +308,11 @@ declare -A TOPO=(
 	[t6]=t6-dcd-tags.sh
 	[t7]=t7-dcd-fault.sh
 	[t8]=t8-dcd-release-semantics.sh
+	[t9]=t9-dcd-two-regions.sh
 )
 # Enumeration first: the extent suites only mean something once the
 # partition they hang off is shown to enumerate correctly.
-ORDER="t1 t2 t3 t4 t5 t6 t8 t7"
+ORDER="t1 t2 t3 t4 t5 t6 t8 t9 t7"
 
 # No args: run everything. Otherwise run only the named suites, e.g.
 #   ./run-all.sh t2          # one suite
