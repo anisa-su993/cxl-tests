@@ -1,6 +1,6 @@
 #!/bin/bash
 # In-guest CXL Dynamic Capacity test driver. TAP-ish output on stdout.
-# Usage: run-tests.sh <suite> [case]   (suite: t1..t9, or a phase: t5b, t6b,
+# Usage: run-tests.sh <suite> [arg]   (suite: t1..t9, or a phase: t5b, t6b,
 #        t8c; t7 takes the malformed-reply case name as its second argument)
 #
 # Host-side phases (extent add/release over QMP) are driven from
@@ -75,6 +75,12 @@ get_dc_config_count() {
 # a spurious failure of the sharpest assertion in the suite.
 mbox_trace_available() {
 	dmesg | grep -q "Sending command: 0x"
+}
+# How many mailbox commands of one opcode the driver sent since the log
+# was last cleared: 0x4801 Get DC Extent List, 0x4802 Add DC Response,
+# 0x4803 Release DC.  Meaningless without the trace; see above.
+mbox_cmd_count() { # mbox_cmd_count <0xNNNN>
+	dmesg | grep -c "Sending command: $1\b"
 }
 # cxl_dc_check() emits one "DC partition N start ..." line per partition it
 # validates. Linux validates only partition 0, however many the device
@@ -215,6 +221,28 @@ group_uuids() { # dax_regionN -> one uuid per tag group
 }
 dax_region_driver() { # dax_regionN -> bound driver name, or ""
 	basename "$(readlink -f $CXL/$1/driver 2>/dev/null)" 2>/dev/null
+}
+# A DAX device over DC capacity is built the way daxctl create-device
+# does it: a write to the dax_region's create attribute adds a size-0
+# device and makes it the region's seed, and writing a tag to the seed's
+# uuid claims every dax_resource of that tag group, giving the device the
+# group's size.  (The size-0 device the dax_region driver adds at probe is
+# not registered as the seed, so the seed attribute reads empty until a
+# create.)  Writing 0 to size and the name to the region's delete
+# attribute is how daxctl destroy-device returns the capacity.
+dax_seed_for() { # dax_regionN -> daxN.M, a fresh unbound seed, or ""
+	echo 1 > $CXL/$1/dax_region/create 2>/dev/null || return 1
+	cat $CXL/$1/dax_region/seed 2>/dev/null
+}
+dax_dev_size() { # daxN.M -> bytes
+	num "$(cat $DAX/$1/size 2>/dev/null)"
+}
+group_total() { # dax_regionN -> sum of every extent's length
+	local e total=0
+	for e in $(extent_dirs "$1"); do
+		total=$((total + $(num "$(cat $e/length)")))
+	done
+	echo $total
 }
 
 # =====================================================================
@@ -402,12 +430,8 @@ t6b)	# Phase B: host added a two-extent group under one tag.
 			test "$(basename "$(dirname "$e")")" != "$dr"
 	done
 	g=$(tag_group_dirs "$dr" | head -1)
-	total=0
-	for e in $(extent_dirs "$dr"); do
-		total=$((total + $(num "$(cat $e/length)")))
-	done
 	expect_eq "tag_group size is the sum of its extents" \
-		"$(num "$(cat $g/size 2>/dev/null)")" "$total"
+		"$(num "$(cat $g/size 2>/dev/null)")" "$(group_total "$dr")"
 	# Match the driver's actual tag-group rejections, not the word "tag":
 	# healthy dyndbg output says "tag" constantly ("Alloc new tag group",
 	# "Notify: type 0 tag ..."), so a bare grep can never pass.
@@ -420,6 +444,7 @@ t6c)	# Phase C: host released the group by tag.
 	expect_eq "tag-based release removed the whole group" \
 		"$(extents_in "$dr")" 0
 	;;
+
 
 # ---------------------------------------------------------------------
 # t8: release is all-or-nothing over whole tag groups.
@@ -489,6 +514,60 @@ t8g)	# Phase G: one chain naming both whole groups must be accepted.
 	expect_eq "no tag_group remains" "$(tag_groups_in "$dr")" 0
 	;;
 
+t8h)	# Phase H: host re-added grp1.  Build a DAX device over it, so the
+	# capacity is in use when the host asks for it back.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "grp1 back for the DAX-held release" "$(extents_in "$dr")" 2
+	tag=$(group_uuids "$dr" | head -1)
+	seed=$(dax_seed_for "$dr")
+	expect_ne "create adds a seed device" "$seed" ""
+	check "claiming grp1's tag populates the seed" \
+		sh -c "echo $tag > $DAX/$seed/uuid"
+	expect_eq "DAX device size is the group's size" \
+		"$(dax_dev_size "$seed")" "$(group_total "$dr")"
+	expect_eq "DAX device reports grp1's tag" "$(cat $DAX/$seed/uuid 2>/dev/null)" "$tag"
+	echo "$seed" > $STATE.daxdev
+	;;
+
+t8i)	# Phase I: host asked for grp1 back while the DAX device holds it.
+	# The DAX layer is asked before anything is torn down and refuses,
+	# so the group stays, no Release DC goes out, and the device keeps
+	# the capacity assigned for a retry.  Then tear the DAX device down
+	# the way daxctl destroy-device does.
+	dr=$(cat $STATE.daxregion 2>/dev/null); dd=$(cat $STATE.daxdev 2>/dev/null)
+	expect_eq "release of a claimed group tore nothing down" \
+		"$(extents_in "$dr")" 2
+	expect_eq "tag_group still present" "$(tag_groups_in "$dr")" 1
+	expect_ne "DAX device keeps its capacity" "$(dax_dev_size "$dd")" 0
+	if mbox_trace_available; then
+		check "release deferred by the DAX layer in log" \
+			bash -c 'dmesg | grep -q "DC release of tag .* deferred: -16"'
+		expect_eq "no Release DC sent for the held group" \
+			"$(mbox_cmd_count 0x4803)" 0
+	else
+		skip "release deferred by the DAX layer in log" "no mailbox trace"
+		skip "no Release DC sent for the held group" "no mailbox trace"
+	fi
+	[ -e $DAX/$dd/driver ] && echo "$dd" > $DAX/$dd/driver/unbind 2>/dev/null
+	check "DAX device shrinks to 0" sh -c "echo 0 > $DAX/$dd/size"
+	check "DAX device deleted" sh -c "echo $dd > $CXL/$dr/dax_region/delete"
+	expect_eq "teardown alone returns nothing to the device" \
+		"$(extents_in "$dr")" 2
+	;;
+
+t8j)	# Phase J: host asked again; nothing holds the group now.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "retried release removed the group" "$(extents_in "$dr")" 0
+	expect_eq "no tag_group remains" "$(tag_groups_in "$dr")" 0
+	check "dax_region survives the release" test -d "$CXL/$dr"
+	if mbox_trace_available; then
+		expect_eq "exactly one Release DC, for the retry" \
+			"$(mbox_cmd_count 0x4803)" 1
+	else
+		skip "exactly one Release DC, for the retry" "no mailbox trace"
+	fi
+	;;
+
 # ---------------------------------------------------------------------
 # t9: two regions over one DC partition (one endpoint decoder each).  A
 # tag group is confined to one region and a tag is unique across the
@@ -519,12 +598,24 @@ t9)	# Phase A: one committed DC region on each of two memdevs.  QEMU's
 	;;
 
 t9c)	# Phase C: host added grp1 to region A, then offered grp1 to B.
+	# The repeated tag is refused in the Add DC Response itself, so the
+	# device never counts the second offer as accepted: two offers, two
+	# responses, and no Release DC to take anything back.
 	dra=$(cat $STATE.daxregion_a); drb=$(cat $STATE.daxregion_b)
 	expect_eq "grp1 surfaced in region A" "$(extents_in "$dra")" 1
 	expect_eq "grp1 is one tag_group in A" "$(tag_groups_in "$dra")" 1
 	expect_eq "grp1 refused in region B" "$(extents_in "$drb")" 0
 	check "cross-region tag refusal logged" \
 		bash -c 'dmesg | grep -q "already online on this host; refusing the group"'
+	if mbox_trace_available; then
+		expect_eq "both offers answered with an Add DC Response" \
+			"$(mbox_cmd_count 0x4802)" 2
+		expect_eq "the refused offer was never accepted: no Release DC" \
+			"$(mbox_cmd_count 0x4803)" 0
+	else
+		skip "both offers answered with an Add DC Response" "no mailbox trace"
+		skip "the refused offer was never accepted: no Release DC" "no mailbox trace"
+	fi
 	;;
 
 t9d)	# Phase D: host added grp2 to region B.
@@ -539,6 +630,15 @@ t9e)	# Phase E: host released grp1 by tag.
 	dra=$(cat $STATE.daxregion_a); drb=$(cat $STATE.daxregion_b)
 	expect_eq "tag-based release emptied region A" "$(extents_in "$dra")" 0
 	expect_eq "region B untouched by A's release" "$(extents_in "$drb")" 1
+	;;
+
+t9f)	# Phase F: host offered grp1 to region B again.  The tag left the
+	# host-wide list with its group, so the same tag is accepted now.
+	dra=$(cat $STATE.daxregion_a); drb=$(cat $STATE.daxregion_b)
+	expect_eq "grp1 accepted in region B once A released it" \
+		"$(extents_in "$drb")" 2
+	expect_eq "region B holds two tag groups" "$(tag_groups_in "$drb")" 2
+	expect_eq "region A stays empty" "$(extents_in "$dra")" 0
 	;;
 
 # ---------------------------------------------------------------------

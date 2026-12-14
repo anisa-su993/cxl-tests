@@ -21,14 +21,15 @@ GRP1_TAG=${GRP1_TAG:-0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}
 GRP2_TAG=${GRP2_TAG:-7c6b5a49-3827-4615-9a0b-1c2d3e4f5061}
 MiB=$((1024 * 1024))
 
-# guest_phase <suite> <tapfile> <append?>
-# Runs one guest phase, tees TAP, returns the guest's exit status.
+# guest_phase <suite> <tapfile> [append] [arg]
+# Runs one guest phase, tees TAP, returns the guest's exit status.  <arg>
+# is handed to the guest driver as its second argument.
 guest_phase() {
-	local suite=$1 tap=$2 append=${3:-}
+	local suite=$1 tap=$2 append=${3:-} arg=${4:-}
 	if [ -n "$append" ]; then
-		guest_ssh "bash /tmp/run-tests.sh $suite" | tee -a "$tap"
+		guest_ssh "bash /tmp/run-tests.sh $suite $arg" | tee -a "$tap"
 	else
-		guest_ssh "bash /tmp/run-tests.sh $suite" | tee "$tap"
+		guest_ssh "bash /tmp/run-tests.sh $suite $arg" | tee "$tap"
 	fi
 	return "${PIPESTATUS[0]}"
 }
@@ -43,6 +44,18 @@ host_ok() {
 	else
 		echo "not ok host$HN - $desc"
 		return 1
+	fi
+}
+# host_fails <desc> <cmd...> - a TAP line for a QMP step QEMU must refuse,
+# e.g. releasing an extent the device never recorded as accepted.
+host_fails() {
+	local desc="$1"; shift
+	HN=$((HN + 1))
+	if "$@" >/dev/null 2>&1; then
+		echo "not ok host$HN - $desc"
+		return 1
+	else
+		echo "ok host$HN - $desc"
 	fi
 }
 
@@ -160,6 +173,7 @@ run_suite() { # run_suite <topo-script> <suite>
 			} | tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t6c "$OUT/$suite.tap" append || rc=1
+
 		fi
 		;;
 	t8)
@@ -238,6 +252,38 @@ run_suite() { # run_suite <topo-script> <suite>
 			} | tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t8g "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase H: re-add grp1, guest builds a DAX device over it ---" \
+				| tee -a "$OUT/$suite.tap"
+			guest_ssh "dmesg -C" >/dev/null 2>&1
+			{
+				host_ok "re-add two-extent group (0+32M, tag grp1)" \
+					dcd_add_group 0 "$GRP1_TAG" \
+						0 $((16 * MiB)) \
+						$((32 * MiB)) $((16 * MiB))
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8h "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase I: release refused while the DAX device holds grp1 ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "tag-based release of grp1 while claimed" \
+					dcd_release 0 0 0 "$GRP1_TAG" tag-based false
+				echo "# release status for grp1: $(dcd_status 0 "$GRP1_TAG" 2>&1)"
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8i "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t8 phase J: release again, DAX device gone ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "tag-based release of grp1 after teardown" \
+					dcd_release 0 0 0 "$GRP1_TAG" tag-based false
+				echo "# release status for grp1: $(dcd_status 0 "$GRP1_TAG" 2>&1)"
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t8j "$OUT/$suite.tap" append || rc=1
 		fi
 		;;
 	t9)
@@ -254,8 +300,13 @@ run_suite() { # run_suite <topo-script> <suite>
 				sleep 3
 				host_ok "offer grp1 again, in region B (mem1)" \
 					on_dev $MEM1 dcd_add 0 0 $((16 * MiB)) "$GRP1_TAG"
+				sleep 3
+				# Refused in the Add DC Response: QEMU drops the
+				# offer, so the range is not there to release.
+				host_fails "mem1 never recorded the refused extent" \
+					on_dev $MEM1 dcd_release 0 0 $((16 * MiB)) \
+						"$GRP1_TAG" prescriptive false
 			} | tee -a "$OUT/$suite.tap"
-			sleep 3
 			guest_phase t9c "$OUT/$suite.tap" append || rc=1
 
 			echo "--- t9 phase D: grp2 to region B ---" \
@@ -275,6 +326,15 @@ run_suite() { # run_suite <topo-script> <suite>
 			} | tee -a "$OUT/$suite.tap"
 			sleep 3
 			guest_phase t9e "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t9 phase F: grp1 offered to region B again ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "add grp1 extent in region B (mem1), A released it" \
+					on_dev $MEM1 dcd_add 0 0 $((16 * MiB)) "$GRP1_TAG"
+			} | tee -a "$OUT/$suite.tap"
+			sleep 3
+			guest_phase t9f "$OUT/$suite.tap" append || rc=1
 		fi
 		;;
 	*)

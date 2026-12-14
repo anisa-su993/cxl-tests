@@ -15,15 +15,16 @@ The DCD suites:
 
 The harness boots a kernel built from the DCD series under an emulated
 CXL topology, drives extents from the host over QMP, runs an in-guest
-TAP driver over ssh, and collects TAP + dmesg. Seven suites cover the
+TAP driver over ssh, and collects TAP + dmesg. Nine suites cover the
 enumeration contract (partition count, contiguity, static-capacity
-shapes), the extent lifecycle, and tag groups.
+shapes), the extent lifecycle, tag groups, capacity in use, and
+host-wide tag uniqueness.
 
 > **Scope.** **Enumeration** (t1–t4) and the **malformed-payload matrix**
 > (t7) guard the prep series; t7 needs the fault-injection knobs on the
 > `dcd-tests` QEMU branch (see "Fault injection" below). **Extents**
-> (t5, t6, t8) exercise the add/release path that QEMU models well, and
-> t8 needs the release semantics of the full series.
+> (t5, t6, t8, t9) exercise the add/release path that QEMU models well;
+> t8 and t9 need the release and tag-group semantics of the full series.
 
 ---
 
@@ -140,7 +141,7 @@ Boots each topology in turn (one QEMU at a time, ssh forwarded on
     ./dcd/run-all.sh t1 t2       # a subset, in the given order
     ./events/run-all.sh retry-required   # same shape
 
-Valid names: `t1 t2 t3 t4 t5 t6 t7 t8` for `dcd/`; `sticky-status`,
+Valid names: `t1 t2 t3 t4 t5 t6 t7 t8 t9` for `dcd/`; `sticky-status`,
 `retry-required`, `bad-record-count`, `endless-records` and `irq-storm`
 for `events/`.
 Wall-clock is dominated by one guest boot per suite.
@@ -262,7 +263,7 @@ releases the whole group with a tag-based release and queries
 `cxl-release-dynamic-capacity-status`; the guest asserts the group is
 gone.
 
-### t8 — release is all-or-nothing over tag groups (~14 checks, 7 phases)
+### t8 — release is all-or-nothing over tag groups (~30 checks, 10 phases)
 
 Same topology as t5. The host adds a two-extent group under one tag and
 then tries to take it apart the wrong ways: releasing one extent of the
@@ -273,9 +274,40 @@ refused in the log, and that the whole-group release succeeds regardless
 of order. Two single-extent groups are then added under different tags
 and released by one chain naming both.
 
+The last three phases cover capacity in use. The host re-adds the group
+and the guest builds a DAX device over it the way `daxctl create-device`
+does: a write to the `dax_region`'s `create` adds a seed device, and
+writing the tag to the seed's `uuid` claims the group. A tag-based
+release must then tear nothing down: the DAX layer
+is asked before any cache invalidation and refuses, the kernel logs the
+deferral and sends no Release DC, so the device keeps the capacity for a
+retry. The guest tears the DAX device down (`size` 0, then the region's
+`delete`), which by itself returns nothing to the device; the host's
+second tag-based release removes the group and is acked with exactly
+one Release DC.
+
 Needs the release semantics from the full DCD series ("Enforce tag-group
 semantics" and the staged release chain); against the prep series alone
 it fails from phase C onward by design.
+
+### t9 — host-wide tag uniqueness across two devices (~24 checks, 5 phases)
+
+    rp0 -- mem0     2G ram + 512M pmem static, 1 x 1G DC region  (sn 0x1)
+    rp1 -- mem1     same, behind its own host bridge and window  (sn 0x2)
+
+QEMU's root ports and host bridges expose a single HDM decoder, so two
+regions on one memdev cannot both be routed; two devices, one region
+each, still exercise the rule that a tag is unique across the host. The
+host adds a one-extent group to region A and then offers the same tag
+to region B. The guest asserts the second offer is refused with the
+"already online on this host" message and, from the mailbox trace, that
+both offers got an Add DC Response and no Release DC was sent: the
+repeated tag is refused in the response itself, never accepted and
+returned. The host confirms QEMU dropped the offer (a prescriptive
+release of that range on mem1 must fail). A second tag is accepted in
+region B, the first group is released from A by tag, and the first tag
+is then offered to B again and must be accepted, since it left the
+host-wide list with its group.
 
 ### t7 — malformed Get DC Configuration payloads (16 cases, 54 checks)
 
@@ -535,10 +567,20 @@ General:
 - A device that actually returns more than eight partition records:
   QEMU caps `num-dc-regions` at eight, so only the advertised count can
   be pushed past it.
-- Tag-based release under the `volatile-dc-memdev` topology: QEMU's Add
-  Response handler stores accepted extents with a null tag in that mode,
-  so a tag-based release matches nothing and no event reaches the guest.
-  t6's final phase fails for that reason until QEMU is fixed.
+- Tag-based release needs the patched QEMU that carries extent tags
+  through accept and release; the branch as fetched stores accepted
+  extents with a null tag under `volatile-dc-memdev`, so a tag-based
+  release matches nothing and t6's tag-based phases fail against it.
+- Forced release: QEMU rejects `forced-removal`, so the kernel's forced
+  release path (no refusal, no response) is covered only by the cxl_test
+  ndctl suite.
+- Recovery after a host crash (the `dax_region` driver reading extents
+  the device still holds when it binds): a QMP `system_reset` leaves the
+  type3 device in a state the rebooted kernel refuses ("Range register
+  decodes outside platform defined CXL ranges", endpoint probe -6), so
+  no region can be created after the reset and the path cannot be
+  driven here. The cxl_test ndctl suite's pre-existing-extents test
+  covers it.
 - No DCD event-interrupt coalescing behaviour: QEMU raises the event
   interrupt synchronously, so the driver's drain loop is exercised only
   in its trivial shape.
