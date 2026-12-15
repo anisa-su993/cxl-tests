@@ -23,8 +23,8 @@ host-wide tag uniqueness.
 > **Scope.** **Enumeration** (t1–t4) and the **malformed-payload matrix**
 > (t7) guard the prep series; t7 needs the fault-injection knobs on the
 > `dcd-tests` QEMU branch (see "Fault injection" below). **Extents**
-> (t5, t6, t8, t9) exercise the add/release path that QEMU models well;
-> t8 and t9 need the release and tag-group semantics of the full series.
+> (t5, t6, t8, t9, t10) exercise the add/release path that QEMU models well;
+> t8, t9 and t10 need the release and tag-group semantics of the full series.
 
 ---
 
@@ -141,7 +141,7 @@ Boots each topology in turn (one QEMU at a time, ssh forwarded on
     ./dcd/run-all.sh t1 t2       # a subset, in the given order
     ./events/run-all.sh retry-required   # same shape
 
-Valid names: `t1 t2 t3 t4 t5 t6 t7 t8 t9` for `dcd/`; `sticky-status`,
+Valid names: `t1 t2 t3 t4 t5 t6 t7 t8 t9 t10` for `dcd/`; `sticky-status`,
 `retry-required`, `bad-record-count`, `endless-records` and `irq-storm`
 for `events/`.
 Wall-clock is dominated by one guest boot per suite.
@@ -308,6 +308,33 @@ release of that range on mem1 must fail). A second tag is accepted in
 region B, the first group is released from A by tag, and the first tag
 is then offered to B again and must be accepted, since it left the
 host-wide list with its group.
+
+### t10 — responses split across the mailbox payload (~22 checks, 4 phases)
+
+Same topology as t5. The `dcd-tests` QEMU branch drops the mailbox
+payload to the spec minimum of 256 bytes, so an Add DC Response or
+Release DC carries ten extents per payload and a Get DC Extent List read
+returns six. The host adds a twelve-extent group under one tag; the guest
+asserts the group surfaced whole and, from the mailbox trace, that the
+Add DC Response went out as two payloads (the first with the More flag)
+and nothing was released. The guest then reboots with the group still
+accepted by the device, the way a host reboot leaves a real device,
+creates the region again, and asserts the `cxl_dax_region` probe read
+the list back in two payloads ("Got extent list 0-5 of 12" and "6-11 of
+12"), recovered all twelve as one group under the same tag, and sent no
+Add DC Response for them. Finally the host releases the group by tag and
+the guest asserts the Release DC took two payloads.
+
+Needs the `dcd-v2-tests` QEMU branch: two fixes, the Add DC Response
+handler honouring the More flag (as fetched it drops the pending group
+after the first payload and refuses the second) and the type3 reset
+clearing the device DVSEC's Mem_Enable (as fetched a rebooted kernel
+read the stale range registers and refused the endpoint); and one knob,
+`CXL_TEST_EVENT_LOG_DEPTH`, which `run-all.sh` sets to 16 for this suite
+because QEMU's event log overflows at eight records and a twelve-record
+add chain would be aborted by the driver before any response went out.
+The extent-list generation-number retry is not driven here: nothing
+changes the list between the two reads.
 
 ### t7 — malformed Get DC Configuration payloads (16 cases, 54 checks)
 
@@ -575,12 +602,12 @@ General:
   release path (no refusal, no response) is covered only by the cxl_test
   ndctl suite.
 - Recovery after a host crash (the `dax_region` driver reading extents
-  the device still holds when it binds): a QMP `system_reset` leaves the
-  type3 device in a state the rebooted kernel refuses ("Range register
-  decodes outside platform defined CXL ranges", endpoint probe -6), so
-  no region can be created after the reset and the path cannot be
-  driven here. The cxl_test ndctl suite's pre-existing-extents test
-  covers it.
+  the device still holds when it binds) needs the type3 reset fix on the
+  `dcd-v2-tests` QEMU branch: as fetched, a reset leaves the device
+  DVSEC's Mem_Enable set, the rebooted kernel reads the stale range
+  registers ("Range register decodes outside platform defined CXL
+  ranges", endpoint probe -6) and no region can be created. With the
+  fix, t10 drives it through a guest reboot.
 - No DCD event-interrupt coalescing behaviour: QEMU raises the event
   interrupt synchronously, so the driver's drain loop is exercised only
   in its trivial shape.

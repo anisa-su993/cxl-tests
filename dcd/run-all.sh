@@ -4,7 +4,7 @@
 # pass.
 #
 # Enumeration suites (t1-t4, t7) are one guest call. The extent suites
-# (t5, t6, t8, t9) interleave: the guest sets up a committed DC
+# (t5, t6, t8, t9, t10) interleave: the guest sets up a committed DC
 # region, the host drives extents over QMP, and the guest is re-entered to
 # assert what surfaced.
 SUITE_DIR="$(dirname "$(readlink -f "$0")")"
@@ -109,10 +109,17 @@ run_t7() { # run_t7 <topo-script>
 	[ "$rc" -ne 0 ] && TOTAL_FAIL=$((TOTAL_FAIL+1))
 }
 
+# Per-suite environment for the QEMU launch.  t10 queues a twelve-record
+# add chain, more than the eight records QEMU's event log holds before it
+# overflows; the dcd-tests branch reads the depth from this knob.
+declare -A SUITE_ENV=(
+	[t10]="CXL_TEST_EVENT_LOG_DEPTH=16"
+)
+
 run_suite() { # run_suite <topo-script> <suite>
 	local topo=$1 suite=$2 rc=0
 	echo "=== $suite ($(basename "$topo")) ==="
-	"$topo" || { echo "launch failed"; TOTAL_FAIL=$((TOTAL_FAIL+1)); return; }
+	env ${SUITE_ENV[$suite]:-} "$topo" || { echo "launch failed"; TOTAL_FAIL=$((TOTAL_FAIL+1)); return; }
 	if ! wait_for_guest "${BOOT_TIMEOUT:-180}"; then
 		echo "guest boot failed"; TOTAL_FAIL=$((TOTAL_FAIL+1)); return
 	fi
@@ -337,6 +344,58 @@ run_suite() { # run_suite <topo-script> <suite>
 			guest_phase t9f "$OUT/$suite.tap" append || rc=1
 		fi
 		;;
+	t10)
+		# Twelve 16M extents at 32M strides: more than the ten an Add
+		# DC Response or Release DC carries in one 256-byte payload,
+		# and two reads of the extent list at six per payload.
+		local t10_extents="" i
+		for i in $(seq 0 11); do
+			t10_extents="$t10_extents $((i * 32 * MiB)) $((16 * MiB))"
+		done
+		guest_ssh "dmesg -C" >/dev/null 2>&1
+		guest_phase t10 "$OUT/$suite.tap" || rc=1
+		if [ $rc -eq 0 ]; then
+			echo "--- t10 phase B: add a twelve-extent tag group ---" \
+				| tee -a "$OUT/$suite.tap"
+			{
+				host_ok "add twelve-extent group (16M at 32M strides, tag grp1)" \
+					dcd_add_group 0 "$GRP1_TAG" $t10_extents
+			} | tee -a "$OUT/$suite.tap"
+			sleep 5
+			guest_phase t10b "$OUT/$suite.tap" append || rc=1
+
+			echo "--- t10 phase C: reboot the guest, create the region again ---" \
+				| tee -a "$OUT/$suite.tap"
+			# A reboot resets the type3 device but not its accepted
+			# extents, as a host reboot leaves a real device.
+			guest_ssh "(sleep 1; systemctl reboot || reboot) >/dev/null 2>&1 &" \
+				>/dev/null 2>&1
+			sleep 5
+			if wait_for_guest "${BOOT_TIMEOUT:-180}"; then
+				guest_scp "$SUITE_DIR/guest/run-tests.sh" \
+					root@localhost:/tmp/ >/dev/null
+				guest_phase t10c "$OUT/$suite.tap" append "$GRP1_TAG" || rc=1
+			else
+				echo "not ok - guest did not come back from the reboot" \
+					| tee -a "$OUT/$suite.tap"
+				rc=1
+			fi
+
+			echo "--- t10 phase D: release the group by tag ---" \
+				| tee -a "$OUT/$suite.tap"
+			# Phase C's log (the reboot took B's, which the guest checked
+			# in place); D counts from a clean one.
+			guest_ssh "dmesg" > "$OUT/$suite-c.dmesg" 2>/dev/null
+			guest_ssh "dmesg -C" >/dev/null 2>&1
+			{
+				host_ok "tag-based release of grp1" \
+					dcd_release 0 0 0 "$GRP1_TAG" tag-based false
+				echo "# release status for grp1: $(dcd_status 0 "$GRP1_TAG" 2>&1)"
+			} | tee -a "$OUT/$suite.tap"
+			sleep 5
+			guest_phase t10d "$OUT/$suite.tap" append || rc=1
+		fi
+		;;
 	*)
 		guest_ssh "dmesg -C" >/dev/null 2>&1
 		# Enumeration suites read dmesg for the DPA layout and the
@@ -369,10 +428,11 @@ declare -A TOPO=(
 	[t7]=t7-dcd-fault.sh
 	[t8]=t8-dcd-release-semantics.sh
 	[t9]=t9-dcd-two-regions.sh
+	[t10]=t6-dcd-tags.sh
 )
 # Enumeration first: the extent suites only mean something once the
 # partition they hang off is shown to enumerate correctly.
-ORDER="t1 t2 t3 t4 t5 t6 t8 t9 t7"
+ORDER="t1 t2 t3 t4 t5 t6 t8 t9 t10 t7"
 
 # No args: run everything. Otherwise run only the named suites, e.g.
 #   ./run-all.sh t2          # one suite

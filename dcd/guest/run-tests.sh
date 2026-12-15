@@ -406,7 +406,7 @@ t5d)	# Phase D: the host released the rest.
 	;;
 
 # ---------------------------------------------------------------------
-t6)	# Phase A: same setup as t5, for tagged extent groups.
+t6|t10)	# Phase A: same setup as t5, for tagged extent groups.
 	region=$(create_dc_region "$mem") || true
 	[ -n "$region" ] || { echo "Bail out! DC region creation failed"; exit 1; }
 	check "DC region commits" commit_region "$region"
@@ -565,6 +565,87 @@ t8j)	# Phase J: host asked again; nothing holds the group now.
 			"$(mbox_cmd_count 0x4803)" 1
 	else
 		skip "exactly one Release DC, for the retry" "no mailbox trace"
+	fi
+	;;
+
+# ---------------------------------------------------------------------
+# t10: host responses split across the 256-byte mailbox payload.  The
+# dcd-tests QEMU branch drops the payload to the spec minimum, so an Add
+# DC Response or Release DC carries ten extents and a Get DC Extent List
+# read returns six: a twelve-extent tag group splits every one of them.
+t10b)	# Phase B: host added a twelve-extent group under one tag.  The
+	# Add DC Response goes out as two payloads, the first with the More
+	# flag, and the device must keep the pending group until the second.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "twelve-extent group surfaced whole" "$(extents_in "$dr")" 12
+	expect_eq "all twelve sit under one tag_group" "$(tag_groups_in "$dr")" 1
+	g=$(tag_group_dirs "$dr" | head -1)
+	expect_eq "tag_group size is the sum of its extents" \
+		"$(num "$(cat $g/size 2>/dev/null)")" "$(group_total "$dr")"
+	check "no tag-group error logged" \
+		bash -c '! dmesg | grep -qE "dropping group|tag already committed|refusing the group"' || true
+	if mbox_trace_available; then
+		expect_eq "Add DC Response sent as two payloads" \
+			"$(mbox_cmd_count 0x4802)" 2
+		expect_eq "no Release DC: the device took both payloads" \
+			"$(mbox_cmd_count 0x4803)" 0
+	else
+		skip "Add DC Response sent as two payloads" "no mailbox trace"
+		skip "no Release DC: the device took both payloads" "no mailbox trace"
+	fi
+	;;
+
+t10c)	# Phase C: the guest rebooted with the group still accepted by the
+	# device, as a host reboot leaves it.  Creating the region again
+	# makes the cxl_dax_region probe read the extent list back: twelve
+	# extents at six per payload is two reads, and the group comes back
+	# whole and tagged, with no Add DC Response for recovered extents.
+	tag=$CASE
+	dmesg -C
+	region=$(create_dc_region "$mem") || true
+	[ -n "$region" ] || { echo "Bail out! DC region creation failed after the reboot"; exit 1; }
+	check "DC region commits after the reboot" commit_region "$region"
+	dr=$(dax_region_for "$region")
+	expect_ne "dax_region created after the reboot" "$dr" ""
+	echo "$region" > $STATE.region
+	echo "$dr" > $STATE.daxregion
+	for i in $(seq 1 10); do
+		[ "$(extents_in "$dr")" -eq 12 ] && break
+		sleep 1
+	done
+	expect_eq "all twelve extents recovered" "$(extents_in "$dr")" 12
+	expect_eq "recovered as one tag_group" "$(tag_groups_in "$dr")" 1
+	expect_eq "recovered group keeps its tag" "$(group_uuids "$dr")" "$tag"
+	if mbox_trace_available; then
+		expect_eq "extent list read in two payloads" \
+			"$(mbox_cmd_count 0x4801)" 2
+		check "first read returned extents 0-5 of 12" \
+			bash -c 'dmesg | grep -q "Got extent list 0-5 of 12"'
+		check "second read returned extents 6-11 of 12" \
+			bash -c 'dmesg | grep -q "Got extent list 6-11 of 12"'
+		expect_eq "no Add DC Response for recovered extents" \
+			"$(mbox_cmd_count 0x4802)" 0
+		expect_eq "no Release DC on recovery" "$(mbox_cmd_count 0x4803)" 0
+	else
+		skip "extent list read in two payloads" "no mailbox trace"
+		skip "first read returned extents 0-5 of 12" "no mailbox trace"
+		skip "second read returned extents 6-11 of 12" "no mailbox trace"
+		skip "no Add DC Response for recovered extents" "no mailbox trace"
+		skip "no Release DC on recovery" "no mailbox trace"
+	fi
+	;;
+
+t10d)	# Phase D: host released the group by tag.  Twelve extents are
+	# acked in two Release DC payloads, the first with the More flag.
+	dr=$(cat $STATE.daxregion 2>/dev/null)
+	expect_eq "tag-based release removed the whole group" \
+		"$(extents_in "$dr")" 0
+	expect_eq "no tag_group remains" "$(tag_groups_in "$dr")" 0
+	if mbox_trace_available; then
+		expect_eq "Release DC sent as two payloads" \
+			"$(mbox_cmd_count 0x4803)" 2
+	else
+		skip "Release DC sent as two payloads" "no mailbox trace"
 	fi
 	;;
 
